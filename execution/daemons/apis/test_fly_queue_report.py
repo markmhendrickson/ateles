@@ -312,9 +312,57 @@ def test_startup_leaves_dead_waiter_when_machine_read_fails_or_is_incomplete(
 
     monkeypatch.setattr(apis.fly_machine_status, "collect", machine_read)
     _task_writes(monkeypatch, state)
-    assert asyncio.run(apis.settle_orphaned_fly_startup()) == {"receipts": 0}
+    notices = Notices()
+    reported = set()
+    assert asyncio.run(apis.settle_orphaned_fly_startup(notices, reported)) == {"receipts": 0}
     assert state["status"] == "executing"
     assert RUN in ledger.snapshot()["queue_waiters"]
+    assert len(notices.messages) == 1
+    assert "machine read unknown" in notices.messages[0]
+    assert TASK in notices.messages[0]
+    assert "cleanup unknown" not in notices.messages[0]
+    assert reported == {"machine"}
+
+
+def test_unknown_machine_report_is_not_suppressed_by_rejected_startup_alert(
+        monkeypatch, tmp_path):
+    ledger, state = _dead_build(monkeypatch, tmp_path)
+    monkeypatch.setattr(apis.fly_machine_status, "collect",
+                        lambda _: _incomplete_machines())
+    notices = Notices()
+    notices.send = lambda *a, **k: False
+    reported = set()
+    asyncio.run(apis.settle_orphaned_fly_startup(notices, reported))
+    assert reported == set()
+    assert state["status"] == "executing"
+    assert RUN in ledger.snapshot()["queue_waiters"]
+    reporter = Notices()
+    monkeypatch.setattr(report.fly_runner.FlyConfig, "from_env",
+                        lambda: SimpleNamespace(ledger_path=ledger.path))
+    asyncio.run(report.report_dead_waiters(reporter, suppress_unknown_causes=reported))
+    assert len(reporter.messages) == 1 and "unknown" in reporter.messages[0]
+
+
+def test_specific_startup_machine_alert_suppresses_duplicate_reporter_unknown(
+        monkeypatch, tmp_path):
+    ledger, state = _dead_build(monkeypatch, tmp_path)
+    monkeypatch.setattr(apis.fly_machine_status, "collect",
+                        lambda _: _incomplete_machines())
+    monkeypatch.setattr(report.fly_runner.FlyConfig, "from_env",
+                        lambda: SimpleNamespace(ledger_path=ledger.path))
+    notices = Notices()
+    reported = set()
+    asyncio.run(apis.settle_orphaned_fly_startup(notices, reported))
+    assert state["status"] == "executing"
+    assert f"machine read unknown for queued tasks: {TASK}" in notices.messages[0]
+    assert reported == {"machine"}
+    reporter = Notices()
+    asyncio.run(report.report_dead_waiters(reporter, suppress_unknown_causes=reported))
+    assert reporter.messages == []
+
+
+async def _incomplete_machines():
+    return {**_machine_status(), "complete": False}
 
 
 @pytest.mark.parametrize("owner_dead", [False, None])
@@ -432,9 +480,14 @@ def test_unknown_waiter_document_refuses_orphaned_receipt(
     monkeypatch.setattr(apis.fly_machine_status, "collect", lambda _: _empty_machines())
     _task_writes(monkeypatch, state)
 
-    assert asyncio.run(apis.settle_orphaned_fly_startup()) == {"receipts": 0}
+    notices = Notices()
+    assert asyncio.run(apis.settle_orphaned_fly_startup(notices)) == {"receipts": 0}
     assert state["status"] == "executing"
     assert json.loads(path.read_text(encoding="utf-8")) == document
+    if waiter_state != "missing":
+        assert len(notices.messages) == 1
+        assert "ledger unreadable" in notices.messages[0]
+        assert "queued task ids unavailable" in notices.messages[0]
 
     assert not ledger.settle_orphaned_delivery(
         key, entry, TASK, 3, machine_status=_machine_status(),
@@ -497,6 +550,138 @@ def _dead_build(monkeypatch, tmp_path):
     return ledger, state
 
 
+def _claimed_waiter(monkeypatch, tmp_path):
+    ledger, state = _dead_build(monkeypatch, tmp_path)
+    reason = "startup recovery"
+    ledger.with_task_recovery_claim(TASK, reason,
+                                    lambda _snap, claim, confirm: (claim(), confirm()))
+    return ledger, state
+
+
+def test_claimed_task_refused_at_each_new_work_entry_point(monkeypatch, tmp_path):
+    ledger, _ = _dead_build(monkeypatch, tmp_path)
+    key = "owner/repo#42"
+    receipt = {"status": "not_delivered", "task_id": TASK, "token": "t"}
+    assert ledger.reserve_delivery(key, receipt)
+    ledger.with_task_recovery_claim(TASK, "startup recovery",
+                                    lambda _snap, claim, confirm: (claim(), confirm()))
+    before = ledger.snapshot()
+    config = fly_runner.FlyConfig(app="x", api_token="", image="", region="")
+    attempts = [
+        lambda: ledger.queue_enter("later", "codex", TASK, "new", 2),
+        lambda: ledger.reserve(config, run_id="later", owner="new",
+                               max_run_seconds=60, task_id=TASK),
+        lambda: ledger.reserve_delivery("new-build", {
+            "status": "launching", "task_id": TASK}),
+        lambda: ledger.supersede_delivery(key, receipt, "next-build", {
+            "status": "launching", "task_id": TASK},
+            before=lambda: pytest.fail("supersede audit ran")),
+    ]
+    for attempt in attempts:
+        with pytest.raises(fly_runner.FlyLedgerError, match="recovery claim: startup recovery"):
+            attempt()
+        assert ledger.snapshot() == before
+    assert ledger.delivery_receipts()[key] == receipt
+
+
+def test_different_recovery_claim_refuses_decision_and_preserves_ledger(monkeypatch, tmp_path):
+    ledger, _ = _claimed_waiter(monkeypatch, tmp_path)
+    before = ledger.snapshot()
+    with pytest.raises(fly_runner.FlyLedgerError, match="different recovery claim"):
+        ledger.with_task_recovery_claim(TASK, "other reason",
+                                        lambda *_: pytest.fail("decision ran"))
+    assert ledger.snapshot() == before
+
+
+def test_claim_save_failure_prevents_task_write_and_alerts(monkeypatch, tmp_path):
+    ledger, state = _dead_build(monkeypatch, tmp_path)
+    real_save = ledger._save
+    task_writes = []
+    cleanup_calls = []
+
+    def fail_claim(data):
+        if TASK in data.get("recovery_claims", {}):
+            raise OSError("claim write failed")
+        return real_save(data)
+
+    monkeypatch.setattr(ledger, "_save", fail_claim)
+    monkeypatch.setattr(apis, "set_task_field_if_version",
+                        lambda *a, **k: task_writes.append((a, k)))
+    monkeypatch.setattr(ledger, "remove_dead_waiters", lambda **kw: cleanup_calls.append(kw))
+    notices = Notices()
+    asyncio.run(apis.settle_orphaned_fly_startup(notices))
+    assert task_writes == [] and cleanup_calls == [] and state["status"] == "executing"
+    assert RUN in ledger.snapshot()["queue_waiters"]
+    assert TASK not in ledger.snapshot().get("recovery_claims", {})
+    assert len(notices.messages) == 1
+    assert "task updates unconfirmed" in notices.messages[0] and TASK in notices.messages[0]
+
+
+def test_unreadable_startup_ledger_skips_task_write_and_reports_unknown(
+        monkeypatch, tmp_path):
+    ledger, state = _dead_build(monkeypatch, tmp_path)
+    ledger.path.write_text("{", encoding="utf-8")
+    task_writes = []
+    monkeypatch.setattr(apis, "set_task_field_if_version",
+                        lambda *a, **k: task_writes.append((a, k)))
+    notices = Notices()
+    reported = set()
+    asyncio.run(apis.settle_orphaned_fly_startup(notices, reported))
+    assert task_writes == [] and state["status"] == "executing"
+    assert ledger.path.read_text(encoding="utf-8") == "{"
+    assert reported == {"ledger"}
+    assert len(notices.messages) == 1
+    assert "ledger unreadable" in notices.messages[0]
+    assert "queued task ids unavailable" in notices.messages[0]
+
+
+@pytest.mark.parametrize("change", ["waiter_row", "owner_live"])
+def test_evidence_change_before_claim_skips_task_write_and_alerts(monkeypatch, tmp_path, change):
+    ledger, state = _dead_build(monkeypatch, tmp_path)
+    original = ledger.with_task_recovery_claim
+    task_writes = []
+
+    def change_before_claim(task_id, reason, decision):
+        with ledger._locked():
+            document = ledger._load()
+            if change == "waiter_row":
+                document["queue_waiters"][RUN]["updated_at"] = 2
+            else:
+                document["owners"]["old"] = fly_runner.this_process_owner("old")
+            ledger._save(document)
+        return original(task_id, reason, decision)
+
+    monkeypatch.setattr(ledger, "with_task_recovery_claim", change_before_claim)
+    monkeypatch.setattr(apis, "set_task_field_if_version",
+                        lambda *a, **k: task_writes.append((a, k)))
+    notices = Notices()
+    asyncio.run(apis.settle_orphaned_fly_startup(notices))
+    assert task_writes == [] and state["status"] == "executing"
+    assert RUN in ledger.snapshot()["queue_waiters"]
+    assert "waiter evidence unconfirmed before task update" in notices.messages[0]
+    assert TASK in notices.messages[0]
+
+
+@pytest.mark.parametrize("change", ["waiter_row", "owner_live"])
+def test_cleanup_rechecks_changed_evidence_under_lock(monkeypatch, tmp_path, change):
+    ledger, _ = _claimed_waiter(monkeypatch, tmp_path)
+    before = ledger.snapshot()
+    row = before["queue_waiters"][RUN]
+    claim = before["recovery_claims"][TASK]
+    with ledger._locked():
+        document = ledger._load()
+        if change == "waiter_row":
+            document["queue_waiters"][RUN]["updated_at"] = 2
+        else:
+            document["owners"]["old"] = fly_runner.this_process_owner("old")
+        ledger._save(document)
+    changed = ledger.snapshot()
+    with pytest.raises(fly_runner.FlyLedgerError, match="evidence changed"):
+        ledger.remove_dead_waiters(expected={RUN: row}, claims={TASK: claim})
+    assert ledger.snapshot() == changed
+    assert RUN in ledger.snapshot()["queue_waiters"]
+
+
 def test_dead_waiter_block_claim_and_real_attempt_entries(monkeypatch, tmp_path):
     ledger, state = _dead_build(monkeypatch, tmp_path)
     notices = Notices()
@@ -519,6 +704,8 @@ def test_dead_waiter_block_claim_and_real_attempt_entries(monkeypatch, tmp_path)
 
 def test_dead_waiter_unconfirmed_task_write_keeps_waiter(monkeypatch, tmp_path):
     ledger, state = _dead_build(monkeypatch, tmp_path)
+    cleanup_calls = []
+    monkeypatch.setattr(ledger, "remove_dead_waiters", lambda **kw: cleanup_calls.append(kw))
     monkeypatch.setattr(apis, "set_task_field_if_version",
                         lambda *a, **k: SimpleNamespace(ok=False, version=None, conflict=False))
     notices = Notices()
@@ -526,18 +713,26 @@ def test_dead_waiter_unconfirmed_task_write_keeps_waiter(monkeypatch, tmp_path):
     assert state["status"] == "executing"
     assert RUN in ledger.snapshot()["queue_waiters"]
     assert TASK in ledger.snapshot()["recovery_claims"]
+    assert cleanup_calls == []
     assert len(notices.messages) == 1 and "task updates unconfirmed (1)" in notices.messages[0]
+    assert TASK in notices.messages[0]
+    assert "cleanup unknown" not in notices.messages[0]
 
 
 def test_dead_waiter_unconfirmed_readback_does_not_remove_waiter(monkeypatch, tmp_path):
     ledger, state = _dead_build(monkeypatch, tmp_path)
+    cleanup_calls = []
+    monkeypatch.setattr(ledger, "remove_dead_waiters", lambda **kw: cleanup_calls.append(kw))
     monkeypatch.setattr(apis, "set_task_field_if_version",
                         lambda *a, **k: SimpleNamespace(ok=True, version="2", conflict=False))
     notices = Notices()
     asyncio.run(apis.settle_orphaned_fly_startup(notices))
     assert state["status"] == "executing"
     assert RUN in ledger.snapshot()["queue_waiters"]
+    assert cleanup_calls == []
     assert "task updates unconfirmed (1)" in notices.messages[0]
+    assert TASK in notices.messages[0]
+    assert "cleanup unknown" not in notices.messages[0]
 
 
 def test_dead_waiter_cleanup_crash_retries_without_second_task_write(monkeypatch, tmp_path):
@@ -548,11 +743,63 @@ def test_dead_waiter_cleanup_crash_retries_without_second_task_write(monkeypatch
     notices = Notices()
     asyncio.run(apis.settle_orphaned_fly_startup(notices))
     assert state["status"] == "blocked" and RUN in ledger.snapshot()["queue_waiters"]
+    assert "waiter cleanup unknown for queued tasks: " + TASK in notices.messages[0]
+    assert "task updates unconfirmed" not in notices.messages[0]
     version = state["version"]
     monkeypatch.setattr(ledger, "remove_dead_waiters", original)
     asyncio.run(apis.settle_orphaned_fly_startup(Notices()))
     assert state["version"] == version
     assert RUN not in ledger.snapshot()["queue_waiters"]
+
+
+@pytest.mark.parametrize("change", ["waiter_row", "owner_live"])
+def test_changed_cleanup_evidence_keeps_waiter_and_alerts(monkeypatch, tmp_path, change):
+    ledger, state = _dead_build(monkeypatch, tmp_path)
+    original = ledger.remove_dead_waiters
+    cleanup_calls = []
+
+    def changed_evidence(*, expected, claims):
+        cleanup_calls.append((expected, claims))
+        with ledger._locked():
+            document = ledger._load()
+            if change == "waiter_row":
+                document["queue_waiters"][RUN]["updated_at"] = 2
+            else:
+                document["owners"]["old"] = fly_runner.this_process_owner("old")
+            ledger._save(document)
+        return original(expected=expected, claims=claims)
+
+    monkeypatch.setattr(ledger, "remove_dead_waiters", changed_evidence)
+    notices = Notices()
+    asyncio.run(apis.settle_orphaned_fly_startup(notices))
+    assert state["status"] == "blocked"
+    assert len(cleanup_calls) == 1
+    assert RUN in ledger.snapshot()["queue_waiters"]
+    assert len(notices.messages) == 1
+    assert f"waiter cleanup unknown for queued tasks: {TASK}" in notices.messages[0]
+
+
+def test_confirmed_claim_save_failure_keeps_waiter_and_alerts(monkeypatch, tmp_path):
+    ledger, state = _dead_build(monkeypatch, tmp_path)
+    real_save = ledger._save
+    cleanup_calls = []
+
+    def fail_confirmation(data):
+        claim = data.get("recovery_claims", {}).get(TASK, {})
+        if "confirmed_at" in claim:
+            raise OSError("confirmation write failed")
+        return real_save(data)
+
+    monkeypatch.setattr(ledger, "_save", fail_confirmation)
+    monkeypatch.setattr(ledger, "remove_dead_waiters",
+                        lambda **kw: cleanup_calls.append(kw))
+    notices = Notices()
+    asyncio.run(apis.settle_orphaned_fly_startup(notices))
+    assert state["status"] == "blocked"
+    assert cleanup_calls == []
+    assert RUN in ledger.snapshot()["queue_waiters"]
+    assert "task updates unconfirmed (1)" in notices.messages[0]
+    assert TASK in notices.messages[0]
 
 
 def test_remove_dead_waiters_requires_expected_row_and_claim(monkeypatch, tmp_path):

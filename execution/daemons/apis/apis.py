@@ -2854,9 +2854,10 @@ async def settle_orphaned_fly_startup(notifier: Notifier | None = None,
     started_at = time.time()
     blocked: list[str] = []
     unconfirmed: list[str] = []
+    evidence_unknown: list[str] = []
     removed: list[str] = []
-    unknown = False
-    machine_unknown = False
+    cleanup_unknown: list[str] = []
+    machine_unknown: list[str] = []
     try:
         ledger = build_delivery._delivery_ledger()
         if not ledger.path.exists():
@@ -2871,7 +2872,8 @@ async def settle_orphaned_fly_startup(notifier: Notifier | None = None,
                   DAEMON_NAME, type(exc).__name__)
         if notifier is not None:
             try:
-                sent = notifier.send("Fly dispatcher restart: ledger unreadable; queued work unknown.",
+                sent = notifier.send("Fly dispatcher restart: ledger unreadable; "
+                                     "queued task ids unavailable until the ledger can be read.",
                                      priority=Priority.BLOCKER, handler=DAEMON_NAME,
                                      dedupe_key=f"fly-startup-unknown:{started_at}", retryable=True)
                 if sent and reported_unknown is not None:
@@ -2901,8 +2903,7 @@ async def settle_orphaned_fly_startup(notifier: Notifier | None = None,
         except Exception as exc:  # noqa: BLE001 — machine state is unknown
             log.error("[%s] Fly startup settlement: machine state unknown (%s)",
                       DAEMON_NAME, type(exc).__name__)
-            machine_unknown = bool(dead)
-            unknown = machine_unknown
+            machine_unknown = sorted({row["task_id"] for _, row in dead})
 
     for key, entry in doc.get("deliveries", {}).items():
         if entry.get("status") != "launching":
@@ -2973,6 +2974,8 @@ async def settle_orphaned_fly_startup(notifier: Notifier | None = None,
                     unconfirmed.append(task_id)
                 continue
             if outcome == "untouched":
+                if task_id not in evidence_unknown:
+                    evidence_unknown.append(task_id)
                 continue
             if outcome != "blocked":
                 if task_id not in unconfirmed:
@@ -2987,13 +2990,25 @@ async def settle_orphaned_fly_startup(notifier: Notifier | None = None,
             except Exception as exc:  # noqa: BLE001 — leave claim for safe retry
                 log.error("[%s] Fly startup waiter cleanup for %s uncertain (%s)",
                           DAEMON_NAME, task_id, type(exc).__name__)
-                unknown = True
-    if notifier is not None and (blocked or unconfirmed or unknown):
-        message = (f"Fly dispatcher restart: tasks confirmed blocked ({len(blocked)}): "
-                   f"{', '.join(blocked) or 'none'}; task updates unconfirmed "
-                   f"({len(unconfirmed)}): {', '.join(unconfirmed) or 'none'}; "
-                   f"waiters removed ({len(removed)}): {', '.join(removed) or 'none'}; "
-                   f"cleanup unknown: {unknown}.")
+                if task_id not in cleanup_unknown:
+                    cleanup_unknown.append(task_id)
+    if notifier is not None and (blocked or unconfirmed or evidence_unknown
+                                 or machine_unknown or cleanup_unknown):
+        parts = []
+        if machine_unknown:
+            parts.append(f"machine read unknown for queued tasks: {', '.join(machine_unknown)}")
+        if blocked:
+            parts.append(f"tasks confirmed blocked ({len(blocked)}): {', '.join(blocked)}")
+        if unconfirmed:
+            parts.append(f"task updates unconfirmed ({len(unconfirmed)}): {', '.join(unconfirmed)}")
+        if evidence_unknown:
+            parts.append("waiter evidence unconfirmed before task update for queued tasks: "
+                         + ", ".join(evidence_unknown))
+        if cleanup_unknown:
+            parts.append(f"waiter cleanup unknown for queued tasks: {', '.join(cleanup_unknown)}")
+        if removed:
+            parts.append(f"waiters removed ({len(removed)}): {', '.join(removed)}")
+        message = "Fly dispatcher restart: " + "; ".join(parts) + "."
         try:
             sent = notifier.send(message, priority=Priority.BLOCKER, handler=DAEMON_NAME,
                                  dedupe_key=f"fly-startup-dropped:{started_at}",
