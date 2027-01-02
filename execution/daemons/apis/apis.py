@@ -2854,6 +2854,9 @@ async def settle_orphaned_fly_startup(notifier: Notifier | None = None,
     started_at = time.time()
     blocked: list[str] = []
     unconfirmed: list[str] = []
+    claim_unknown: list[str] = []
+    confirmation_unknown: list[str] = []
+    ledger_recheck_unknown: list[str] = []
     evidence_unknown: list[str] = []
     removed: list[str] = []
     cleanup_unknown: list[str] = []
@@ -2956,22 +2959,31 @@ async def settle_orphaned_fly_startup(notifier: Notifier | None = None,
             task_id = row["task_id"]
             reason = ("Former dispatcher owned a queued Fly build. Delivery evidence is "
                       "incomplete; inspect the branch and ledger before refiling the task.")
+            phase = "ledger recheck"
             def decide(snap, claim, confirm):
+                nonlocal phase
                 if (snap.queue_waiters.get(run_id) != row
                         or not _dead_waiter_evidence(snap, task_id, machines)):
                     return "untouched", None
+                phase = "claim persistence"
                 claim()
+                phase = "task update"
                 if not _block_dead_fly_waiter(task_id, run_id, reason):
                     return "unconfirmed", None
+                phase = "claim confirmation"
                 return "blocked", confirm()
             try:
                 outcome, claim = await asyncio.to_thread(
                     ledger.with_task_recovery_claim, task_id, reason, decide)
             except Exception as exc:  # noqa: BLE001 — claim or task outcome unknown
-                log.error("[%s] Fly startup claim for %s uncertain (%s)",
-                          DAEMON_NAME, task_id, type(exc).__name__)
-                if task_id not in unconfirmed:
-                    unconfirmed.append(task_id)
+                log.error("[%s] Fly startup %s for %s uncertain (%s)",
+                          DAEMON_NAME, phase, task_id, type(exc).__name__)
+                affected = {"ledger recheck": ledger_recheck_unknown,
+                            "claim persistence": claim_unknown,
+                            "task update": unconfirmed,
+                            "claim confirmation": confirmation_unknown}[phase]
+                if task_id not in affected:
+                    affected.append(task_id)
                 continue
             if outcome == "untouched":
                 if task_id not in evidence_unknown:
@@ -2992,8 +3004,9 @@ async def settle_orphaned_fly_startup(notifier: Notifier | None = None,
                           DAEMON_NAME, task_id, type(exc).__name__)
                 if task_id not in cleanup_unknown:
                     cleanup_unknown.append(task_id)
-    if notifier is not None and (blocked or unconfirmed or evidence_unknown
-                                 or machine_unknown or cleanup_unknown):
+    if notifier is not None and (blocked or unconfirmed or claim_unknown
+                                 or confirmation_unknown or ledger_recheck_unknown
+                                 or evidence_unknown or machine_unknown or cleanup_unknown):
         parts = []
         if machine_unknown:
             parts.append(f"machine read unknown for queued tasks: {', '.join(machine_unknown)}")
@@ -3001,6 +3014,15 @@ async def settle_orphaned_fly_startup(notifier: Notifier | None = None,
             parts.append(f"tasks confirmed blocked ({len(blocked)}): {', '.join(blocked)}")
         if unconfirmed:
             parts.append(f"task updates unconfirmed ({len(unconfirmed)}): {', '.join(unconfirmed)}")
+        if claim_unknown:
+            parts.append("recovery claim persistence unknown for queued tasks: "
+                         + ", ".join(claim_unknown))
+        if confirmation_unknown:
+            parts.append("recovery claim confirmation unknown for queued tasks: "
+                         + ", ".join(confirmation_unknown))
+        if ledger_recheck_unknown:
+            parts.append("ledger recheck unreadable for queued tasks: "
+                         + ", ".join(ledger_recheck_unknown))
         if evidence_unknown:
             parts.append("waiter evidence unconfirmed before task update for queued tasks: "
                          + ", ".join(evidence_unknown))

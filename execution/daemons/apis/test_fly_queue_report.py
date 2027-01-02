@@ -614,7 +614,9 @@ def test_claim_save_failure_prevents_task_write_and_alerts(monkeypatch, tmp_path
     assert RUN in ledger.snapshot()["queue_waiters"]
     assert TASK not in ledger.snapshot().get("recovery_claims", {})
     assert len(notices.messages) == 1
-    assert "task updates unconfirmed" in notices.messages[0] and TASK in notices.messages[0]
+    assert "recovery claim persistence unknown" in notices.messages[0]
+    assert "task updates unconfirmed" not in notices.messages[0]
+    assert TASK in notices.messages[0]
 
 
 def test_unreadable_startup_ledger_skips_task_write_and_reports_unknown(
@@ -798,7 +800,8 @@ def test_confirmed_claim_save_failure_keeps_waiter_and_alerts(monkeypatch, tmp_p
     assert state["status"] == "blocked"
     assert cleanup_calls == []
     assert RUN in ledger.snapshot()["queue_waiters"]
-    assert "task updates unconfirmed (1)" in notices.messages[0]
+    assert "recovery claim confirmation unknown" in notices.messages[0]
+    assert "task updates unconfirmed" not in notices.messages[0]
     assert TASK in notices.messages[0]
 
 
