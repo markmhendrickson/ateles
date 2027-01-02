@@ -77,7 +77,7 @@ class Writable(Store):
         if body["idempotency_key"] in self.keys:
             if self.keys[body["idempotency_key"]] != body["entities"]:
                 raise stale("IDEMPOTENCY_CONFLICT")
-            return {"status": "replayed"}
+            return self.answer("replayed", body)
         for one in body["entities"]:
             assert set(one) == {"entity_id", "entity_type", "expected_observation_count", "expected_snapshot", "changes"} and one["expected_snapshot"]
             if one["entity_id"] not in self.tasks:
@@ -89,7 +89,12 @@ class Writable(Store):
             for change in one["changes"]:
                 self.write(one["entity_id"], **{change["field"]: change["value"]})
         self.keys[body["idempotency_key"]] = json.loads(json.dumps(body["entities"]))
-        return {"status": "applied"}
+        return self.answer("applied", body)
+
+    def answer(self, status, body):
+        """Both tasks as they are now, in the order of their ids."""
+        return {"status": status, "entities": [{"entity_id": key, "entity_type": "task", "observation_count": self.counts.get(key, 1), "snapshot": dict(self.tasks[key])}
+                                               for key in sorted(one["entity_id"] for one in body["entities"])]}
 
     def write(self, key, **fields):
         self.tasks[key] = {**self.tasks[key], **fields}
@@ -318,7 +323,8 @@ def test_a_link_that_changes_after_any_read_leaves_this_task_open_or_everything_
             assert getattr(store, when) is None, "the change was made"
             assert store.tasks[TASK]["status"] == status, (number, when)
             if number == last and (when == "after" or what != "next one deleted"):
-                assert store.writes.count("/corrections/transaction") == 2 and f"{TASK} is open now. Run the command again" in said
+                assert store.writes.count("/corrections/transaction") == 2 and f"{TASK} is open again, as it was before. Run the command again" in said
+            assert store.tasks[TASK].get("completed_date") is None, (number, when)
             if undo:
                 refused(store, ".")
                 assert store.tasks[TASK]["status"] == status
@@ -352,7 +358,7 @@ def test_a_task_that_changes_after_the_last_look_is_not_closed_on(who, fields):
 def test_a_next_task_that_appears_after_an_ended_rule_was_looked_at_opens_this_one_again():
     store = Writable(recurrence=ENDED)
     store.before = lambda at: at == closing(recurrence=ENDED) and store.links.append(("FOLLOWS", SECOND, TASK))
-    assert f"a next task of {TASK} has appeared. {TASK} is open now" in refused(store, "the check after the closing did not pass")
+    assert f"a next task of {TASK} has appeared. {TASK} is open again" in refused(store, "the check after the closing did not pass")
     assert store.tasks[TASK]["status"] == "pending"
 
 
@@ -383,17 +389,17 @@ def test_any_request_that_fails_ends_the_run_with_this_task_open(rule, failure):
                 raise failure
         store.before = fail
         said = attempt(store)
-        assert store.tasks[TASK]["status"] == "pending", number
+        assert (store.tasks[TASK]["status"], store.tasks[TASK].get("completed_date")) == ("pending", None), number
         assert store.writes.count("/corrections/transaction") == (2 if number > last else 0), number
-        assert (f"{TASK} is open now" in said) is (number > last), number
+        assert (f"{TASK} is open again" in said) is (number > last), number
         store.before = None
         complete(store)
         assert store.tasks[TASK]["status"] == "done" and (rule == ENDED or finished(store))
 
 
-@pytest.mark.parametrize("extra", [0, 1, 2])
+@pytest.mark.parametrize("extra", [0, 1])
 def test_if_it_cannot_be_opened_again_the_run_says_so_and_what_to_do(extra):
-    """Neotoma is gone after the closing: for the check, and for one of the three requests that open this task again."""
+    """Neotoma is gone after the closing: for the check, and for one of the two requests that open this task again."""
     last = closing()
     store = Writable(status="blocked")
 
@@ -402,28 +408,92 @@ def test_if_it_cannot_be_opened_again_the_run_says_so_and_what_to_do(extra):
             raise TimeoutError("private text")
     store.before = fail
     said = attempt(store)
-    assert f"{TASK} may still be closed; if it is, set its status back to blocked. Run the command again" in said
+    assert f"{TASK} may still be closed" in said and "If it should be open, set its status to blocked and its completed_date to nothing. Run the command again" in said
     store.before = None
     if store.tasks[TASK]["status"] == "done":
-        store.write(TASK, status="blocked")
+        store.write(TASK, status="blocked", completed_date=None)
     complete(store)
     assert finished(store)
 
 
-@pytest.mark.parametrize("fields, state", [({"status": "waiting"}, "is open now"), ({"status": "cancelled"}, "may still be closed")])
-def test_opening_again_takes_back_nothing_that_someone_else_wrote(fields, state):
-    last = closing()
-    for number in (last + 1, last + 2, last + 3):
-        store = Writable()
+def unlinked(*writes, at=1, **fields):
+    """A run whose check after the closing fails, because a link is gone. Someone else writes this to the task, this many requests after the closing."""
+    last = closing(**fields)
+    store = Writable(**fields)
 
-        def other(at):
-            if at == last:
-                store.links.remove(("PART_OF", OTHER, PLAN))
-            if at == number:
-                store.write(TASK, **fields)
-        store.before = other
-        assert state in attempt(store)
-        assert store.tasks[TASK]["status"] == fields["status"], number
+    def other(number):
+        if number == last:
+            store.links.remove(("PART_OF", OTHER, PLAN))
+        if number == last + at:
+            for one in writes:
+                store.write(TASK, **one)
+    store.before = other
+    said = attempt(store)
+    store.before = None
+    return store, said
+
+
+REOPENING = 7  # the check reads six times, and then this task is opened again
+
+
+def test_opening_again_gives_back_the_status_and_the_day_that_were_there():
+    for day in (None, "2026-12-01"):
+        store, said = unlinked(status="blocked", completed_date=day)
+        assert f"{TASK} is open again, as it was before" in said
+        assert (store.tasks[TASK]["status"], store.tasks[TASK]["completed_date"]) == ("blocked", day)
+        [_, (_, body)] = [call for call in store.calls if call[0] == "/corrections/transaction"]
+        assert body["entities"] == [{"entity_id": TASK, "entity_type": "task", "expected_observation_count": 3, "expected_snapshot": {"status": "done"},
+                                     "changes": [{"field": "status", "value": "blocked"}, {"field": "completed_date", "value": day}]}]
+        complete(store)
+        assert finished(store)
+
+
+def test_this_task_can_be_opened_again_more_than_once():
+    store = Writable()
+    for _ in range(3):
+        store.after = lambda _at: store.writes[-1:] == ["/corrections/transaction"] and store.links.count(("PART_OF", OTHER, PLAN)) and store.links.remove(("PART_OF", OTHER, PLAN))
+        assert f"{TASK} is open again" in attempt(store)
+        store.after = None
+    complete(store)
+    assert finished(store)
+
+
+@pytest.mark.parametrize("at", range(1, REOPENING + 1))
+def test_open_again_preserves_a_later_reclose(at):
+    """Someone opens the task and closes it again, before this run takes back its own closing."""
+    store, said = unlinked({"status": "pending"}, {"status": "done", "completed_date": "2027-01-09"}, at=at)
+    assert (store.tasks[TASK]["status"], store.tasks[TASK]["completed_date"]) == ("done", "2027-01-09")
+    assert "something else was written to it since, which stays" in said and "is open again" not in said
+
+
+@pytest.mark.parametrize("fields", [{"status": "done"}, {"notes": "private note of someone"}, {"completed_date": "2027-01-08"}, {"status": "waiting"}, {"status": "cancelled"}])
+@pytest.mark.parametrize("at", range(1, REOPENING + 2))
+def test_opening_again_takes_back_nothing_that_someone_else_wrote(fields, at):
+    """Also if it is the same value again, and also right after this task was opened again."""
+    store, said = unlinked(fields, at=at)
+    assert {key: store.tasks[TASK][key] for key in fields} == fields
+    if at <= REOPENING:
+        assert store.tasks[TASK]["status"] == fields.get("status", "done") and "is open again" not in said
+    else:
+        assert ("is open again" in said) is ("notes" in fields)
+
+
+@pytest.mark.parametrize("change", [
+    {"status": "replayed"}, {"status": None}, {"entities": None}, {"entities": []}, {"entities": [None]}, {"entities": [{"entity_id": OTHER, "observation_count": 3}]},
+    {"entities": [{"entity_id": TASK}]}, {"entities": [{"entity_id": TASK, "observation_count": "3"}]}, {"entities": [{"entity_id": TASK, "observation_count": True}]},
+    {"entities": [{"entity_id": TASK, "observation_count": 3}] * 2}])
+def test_without_a_sure_version_of_its_own_closing_nothing_is_taken_back(change):
+    """The client sends a request again if its answer was lost. That answer shows the task as it is by then."""
+    store = Writable()
+
+    def answer(body):
+        store.links.remove(("PART_OF", OTHER, PLAN))
+        store.answers.clear()
+        return {**store.read("POST", "/corrections/transaction", body), **change}
+    store.answers["/corrections/transaction"] = answer
+    said = attempt(store)
+    assert store.writes.count("/corrections/transaction") == 1 and store.tasks[TASK]["status"] == "done"
+    assert "may still be closed" in said and "set its status to pending and its completed_date to nothing" in said
 
 
 @pytest.mark.parametrize("status", ["pending", "blocked", "in_progress"])

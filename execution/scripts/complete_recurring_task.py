@@ -20,7 +20,9 @@ refuses if this task or the next one was written to since it was looked at.
 That transaction cannot watch links, and Neotoma has nothing that can. So the
 links are read once more after the closing. If one is missing by then, if a second
 next task is there, or if that cannot be read, this command opens this task again
-and ends with 1. It says "is closed" only after that check.
+and ends with 1. It takes back only its own closing: if something else was written
+to this task since, it changes nothing and says so. It says "is closed" only after
+that check.
 
 Exit codes: 0 done (or shown), 1 refused or failed. Output names ids, dates and
 the rule, never the text of a task.
@@ -44,7 +46,7 @@ from execution.scripts import next_recurring_task as reading  # noqa: E402
 from execution.scripts.metrics import neotoma_io  # noqa: E402
 from execution.scripts.next_recurring_task import Plan, Refused, Requester, Unclear  # noqa: E402
 from lib.capabilities import neotoma_http  # noqa: E402
-from lib.daemon_runtime.task_lifecycle import TaskStatus, is_terminal  # noqa: E402
+from lib.daemon_runtime.task_lifecycle import TaskStatus  # noqa: E402
 from lib.recurrence import RecurrenceError  # noqa: E402
 
 AGAIN = "Run the command again: it says what is done and does the rest."
@@ -98,17 +100,26 @@ def version(task_id: str, request: Requester) -> dict[str, Any]:
             "expected_snapshot": {"status": fields["status"]}, "changes": []}
 
 
-def close(both: list[dict[str, Any]], closed: date, status: str, request: Requester) -> None:
-    """Write the closing day and the status of the first one together, or nothing."""
+def close(both: list[dict[str, Any]], closed: date, status: str, request: Requester) -> dict[str, Any] | None:
+    """Write the closing day and the status of the first one together, or nothing. Returns the version of it which that produced.
+
+    None if the answer does not say so. Only an answer that the closing was applied just now does: a repeated one shows the
+    task as it is by then, maybe with what others wrote.
+    """
     this = both[0]
     this["changes"] = [{"field": "completed_date", "value": closed.isoformat()}, {"field": "status", "value": status}]
     try:
-        request("POST", "/corrections/transaction", {
+        answer = request("POST", "/corrections/transaction", {
             "idempotency_key": f"recurring-close-{this['entity_id']}-{this['expected_observation_count']}", "entities": both})
     except neotoma_http.NeotomaRequestError as exc:
         if exc.status != 409:
             raise
         raise Refused(f"something else was written to {' or '.join(one['entity_id'] for one in both)} in the meantime, so this run closed nothing. {AGAIN}") from None
+    rows = answer.get("entities") if answer.get("status") == "applied" else None
+    counts = [row.get("observation_count") for row in rows if isinstance(row, dict) and row.get("entity_id") == this["entity_id"]] if isinstance(rows, list) else []
+    if len(counts) != 1 or type(counts[0]) is not int:
+        return None
+    return {"entity_id": this["entity_id"], "entity_type": "task", "expected_observation_count": counts[0], "expected_snapshot": {"status": status}}
 
 
 def confirm(task_id: str, new: str | None, status: str, closed: date, request: Requester) -> None:
@@ -125,16 +136,20 @@ def confirm(task_id: str, new: str | None, status: str, closed: date, request: R
             raise Refused(f"{new} is not linked with PART_OF to {', '.join(sorted(whole - there))}")
 
 
-def open_again(task_id: str, before: str, status: str, request: Requester) -> bool:
-    """Take back the closing that this run wrote, and nothing that someone else wrote since. True if this task is open now."""
+def open_again(closed: dict[str, Any] | None, before: dict[str, Any], request: Requester) -> bool:
+    """Take back exactly the closing that this run wrote: status and closing day. True if both were read back as they were before.
+
+    `closed` is this task in the version which that closing produced. If anything was written to it since, even the
+    same values again, Neotoma refuses this, and nothing is changed.
+    """
+    if not closed:
+        return False
     try:
-        this = version(task_id, request)
-        if this["expected_snapshot"]["status"] == status:
-            this["changes"] = [{"field": "status", "value": before}]
-            request("POST", "/corrections/transaction", {
-                "idempotency_key": f"recurring-open-{task_id}-{this['expected_observation_count']}", "entities": [this]})
-        now = reading.read_task(task_id, request).get("status")
-        return isinstance(now, str) and not is_terminal(now)
+        request("POST", "/corrections/transaction", {
+            "idempotency_key": f"recurring-open-{closed['entity_id']}-{closed['expected_observation_count']}",
+            "entities": [{**closed, "changes": [{"field": field, "value": value} for field, value in before.items()]}]})
+        now = reading.read_task(closed["entity_id"], request)
+        return {field: now.get(field) for field in before} == before
     except (Refused, *UNUSABLE):
         return False
 
@@ -160,12 +175,14 @@ def complete(task_id: str, *, today: date, done: bool = True, apply: bool = Fals
         raise Refused(f"the next task {new or ''} was not read back as it should be, or something changed in the meantime, so {task_id} was not closed. {AGAIN}")
     if new:
         say(f"Next task is in place: {new}, due {ready.wanted['due_date']}.")
-    close(both, found.closed, status, request)
+    written = close(both, found.closed, status, request)
     try:
         confirm(task_id, new, status, found.closed, request)
     except (Refused, *UNUSABLE) as exc:
-        before = ready.task["status"]
-        state = "is open now" if open_again(task_id, before, status, request) else f"may still be closed; if it is, set its status back to {before}"
+        before = {field: ready.task.get(field) for field in ("status", "completed_date")}
+        state = "is open again, as it was before" if open_again(written, before, request) else (
+            "may still be closed, or something else was written to it since, which stays. Look at it. If it should be open, "
+            f"set its status to {before['status']} and its completed_date to {before['completed_date'] or 'nothing'}")
         raise Refused(f"the check after the closing did not pass: {reason(exc)}. {task_id} {state}. {AGAIN}") from None
     say(f"{task_id} is closed as {status}, completed_date {found.closed}.")
 
