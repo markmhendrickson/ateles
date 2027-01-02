@@ -18,8 +18,10 @@ RUN = "fly-0123456789abcdef"
 TASK = "ent_task"
 
 
-def _record_owner(ledger, *, stale=False):
+def _record_owner(ledger, *, stale=False, dead=False):
     owner = fly_runner.this_process_owner("old")
+    if dead:
+        owner["pid"] = 999999999
     heartbeat = ledger._clock() - 10_000 if stale else ledger._clock()
     with ledger._locked():
         doc = ledger._load()
@@ -53,7 +55,7 @@ class Notices:
 
 def _setup(monkeypatch, *, dead=True, active=False, complete=True):
     notes = {"value": "", "version": "v1", "writes": 0}
-    owner = {"id": "owner", "pid": 999999, "start": "1", "host": "test", "heartbeat": 1}
+    owner = {**fly_runner.this_process_owner("owner"), "heartbeat": 1}
     row = {"provider": "codex", "task_id": TASK, "owner": "owner",
            "entered_at": 1, "updated_at": 1, "review": False}
 
@@ -537,12 +539,7 @@ def test_cloud_only_startup_settlement_starts_no_agent(monkeypatch, tmp_path):
 def _dead_build(monkeypatch, tmp_path):
     ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
     ledger.queue_enter(RUN, "codex", TASK, "old", 1)
-    owner = fly_runner.this_process_owner("old")
-    owner["pid"] = 999999999
-    with ledger._locked():
-        doc = ledger._load()
-        doc["owners"]["old"] = {**owner, "heartbeat": 1}
-        ledger._save(doc)
+    _record_owner(ledger, stale=True, dead=True)
     state = {"status": "executing", "notes": "", "version": 1}
     monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
     monkeypatch.setattr(apis.fly_machine_status, "collect", lambda _: _empty_machines())
@@ -644,13 +641,13 @@ def test_evidence_change_before_claim_skips_task_write_and_alerts(monkeypatch, t
     task_writes = []
 
     def change_before_claim(task_id, reason, decision):
-        with ledger._locked():
-            document = ledger._load()
-            if change == "waiter_row":
+        if change == "owner_live":
+            _record_owner(ledger)
+        else:
+            with ledger._locked():
+                document = ledger._load()
                 document["queue_waiters"][RUN]["updated_at"] = 2
-            else:
-                document["owners"]["old"] = fly_runner.this_process_owner("old")
-            ledger._save(document)
+                ledger._save(document)
         return original(task_id, reason, decision)
 
     monkeypatch.setattr(ledger, "with_task_recovery_claim", change_before_claim)
@@ -660,6 +657,9 @@ def test_evidence_change_before_claim_skips_task_write_and_alerts(monkeypatch, t
     asyncio.run(apis.settle_orphaned_fly_startup(notices))
     assert task_writes == [] and state["status"] == "executing"
     assert RUN in ledger.snapshot()["queue_waiters"]
+    if change == "owner_live":
+        assert not fly_runner.owner_provably_dead(ledger.snapshot()["owners"]["old"])
+    assert len(notices.messages) == 1
     assert "waiter evidence unconfirmed before task update" in notices.messages[0]
     assert TASK in notices.messages[0]
 
@@ -670,18 +670,20 @@ def test_cleanup_rechecks_changed_evidence_under_lock(monkeypatch, tmp_path, cha
     before = ledger.snapshot()
     row = before["queue_waiters"][RUN]
     claim = before["recovery_claims"][TASK]
-    with ledger._locked():
-        document = ledger._load()
-        if change == "waiter_row":
+    if change == "owner_live":
+        _record_owner(ledger)
+    else:
+        with ledger._locked():
+            document = ledger._load()
             document["queue_waiters"][RUN]["updated_at"] = 2
-        else:
-            document["owners"]["old"] = fly_runner.this_process_owner("old")
-        ledger._save(document)
+            ledger._save(document)
     changed = ledger.snapshot()
     with pytest.raises(fly_runner.FlyLedgerError, match="evidence changed"):
         ledger.remove_dead_waiters(expected={RUN: row}, claims={TASK: claim})
     assert ledger.snapshot() == changed
     assert RUN in ledger.snapshot()["queue_waiters"]
+    if change == "owner_live":
+        assert not fly_runner.owner_provably_dead(changed["owners"]["old"])
 
 
 def test_dead_waiter_block_claim_and_real_attempt_entries(monkeypatch, tmp_path):
@@ -762,13 +764,13 @@ def test_changed_cleanup_evidence_keeps_waiter_and_alerts(monkeypatch, tmp_path,
 
     def changed_evidence(*, expected, claims):
         cleanup_calls.append((expected, claims))
-        with ledger._locked():
-            document = ledger._load()
-            if change == "waiter_row":
+        if change == "owner_live":
+            _record_owner(ledger)
+        else:
+            with ledger._locked():
+                document = ledger._load()
                 document["queue_waiters"][RUN]["updated_at"] = 2
-            else:
-                document["owners"]["old"] = fly_runner.this_process_owner("old")
-            ledger._save(document)
+                ledger._save(document)
         return original(expected=expected, claims=claims)
 
     monkeypatch.setattr(ledger, "remove_dead_waiters", changed_evidence)
@@ -777,6 +779,8 @@ def test_changed_cleanup_evidence_keeps_waiter_and_alerts(monkeypatch, tmp_path,
     assert state["status"] == "blocked"
     assert len(cleanup_calls) == 1
     assert RUN in ledger.snapshot()["queue_waiters"]
+    if change == "owner_live":
+        assert not fly_runner.owner_provably_dead(ledger.snapshot()["owners"]["old"])
     assert len(notices.messages) == 1
     assert f"waiter cleanup unknown for queued tasks: {TASK}" in notices.messages[0]
 
