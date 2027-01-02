@@ -1150,6 +1150,11 @@ async def test_fast_successful_run_is_confirmed_after_reaching_done(
     monkeypatch.setattr(apis, "_spawn_harness_skill", succeed)
 
     result = await _resolve(brief_id, "approve")
+    # The resolver returns once the run is accepted; the run finishes on its own
+    # task. Wait for it, so the outcome never depends on event-loop ordering.
+    await asyncio.wait_for(
+        asyncio.gather(*list(apis._background_dispatch_tasks)), timeout=5
+    )
 
     assert records[task_id]["snapshot"]["status"] == "done"
     assert records[task_id]["snapshot"]["result"] == _CICADA_PR_HEADER
