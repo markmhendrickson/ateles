@@ -156,7 +156,8 @@ exposure. Those are examples of configured domains, not audience qualifications.
 ### 4. Calendar, communications, and personal operations
 
 `gorilla` + `scrape-chatgpt-workout` (workout logging, progression analysis, inactivity nudges);
-`cotinga` (05:00 meeting-prep briefings), `sylvia` + `remember-calendar` (recurring-task ↔ calendar sync),
+`cotinga` (05:00 meeting-prep briefings), `sylvia` (reminders for recurring tasks; none go out until its connection to Neotoma is repaired),
+`remember-calendar` (puts recorded events on the calendar),
 `find-technician-slot` (scheduling around workouts); `strix` + `record_meeting` + `tyto` + `piculet`
 (meeting recording and transcription with consent tracking); `turdus` + `email-triage*` + `riparia`
 (email triage, drafting, reply routing); `language` (English / Spanish / Catalan, Barcelona usage).

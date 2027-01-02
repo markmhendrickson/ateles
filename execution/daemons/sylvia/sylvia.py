@@ -1,33 +1,33 @@
 #!/usr/bin/env python3
 """
-Sylvia — Recurring Task Lifecycle Daemon
+Sylvia — reminders for recurring tasks
 Named after Sylvia (warblers) — tireless, methodical, foraging daily without missing a cycle.
 
-Runs once daily via launchd StartCalendarInterval.
+Runs once daily via launchd StartCalendarInterval. It reads the tasks that carry
+a `recurrence` rule and reminds the operator of those of theirs that are due soon.
+It sends nothing unless SYLVIA_SEND_REMINDERS is 1: a reminder holds task titles,
+and the operator decides whether they may go out. It sends them at most once a
+day: if it is not certain that a message arrived, or what was done today, an alert
+says so and what to do, and nothing is repeated.
 
-Two scans per run:
-
-1. Neotoma task scan — find tasks with a `recurrence` field set:
-   - Roll due_date forward after completion.
-   - Create Google Calendar events for tasks that lack one.
-   - On due date: audience=agent tasks are left for Apis; audience=human tasks
-     get a Telegram reminder.
-
-2. Google Calendar scan — find upcoming events (next 7 days) with no matching
-   Neotoma task; import them as new tasks (audience=human by default).
-
-Neotoma is authoritative for recurrence rules. Calendar is output/import surface only.
+It writes nothing: not to Neotoma, not to a calendar. A finished recurring task
+stays finished. The next one is a new task, made when the current one is
+completed (docs/foundation/work_model.md, "A recurring task is one live instance,
+and its completion creates the next"), so moving the date of the old one here
+would make a second live task.
 """
 
 from __future__ import annotations
 
-import json
+import fcntl
 import os
 import re
 import shutil
 import subprocess
 import sys
-from datetime import date, timedelta
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import date
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -51,8 +51,9 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from execution.scripts.metrics import neotoma_io
 from lib.daemon_runtime.logging_setup import configure_daemon_logging
-from lib.daemon_runtime.task_lifecycle import is_backlog
+from lib.recurring_tasks import RecurringTask, due_soon, recurring_tasks
 
 try:
     from lib.notify import Notifier
@@ -83,21 +84,17 @@ LOG_DIR = Path.home() / "Library" / "Logs" / "ateles"
 LOG_FILE = LOG_DIR / "sylvia.log"
 STATE_FILE = Path(__file__).parent / ".sylvia_last_run"
 
-NEOTOMA_BEARER_TOKEN = os.environ.get("NEOTOMA_BEARER_TOKEN", "")
-NEOTOMA_BASE_URL = os.environ.get(
-    "NEOTOMA_BASE_URL", "https://neotoma.markmhendrickson.com"
-)
-NEOTOMA_CMD = shutil.which("neotoma") or "neotoma"
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 TELEGRAM_TOPIC_SYLVIA = os.environ.get("TELEGRAM_TOPIC_SYLVIA", "") or os.environ.get(
     "TELEGRAM_TOPIC_TASKS", ""
 )
 
+# Off unless it is exactly 1. Off means that nothing goes to Telegram, a failure alert included.
+SEND_REMINDERS = os.environ.get("SYLVIA_SEND_REMINDERS", "") == "1"
+
 # How many days ahead to check for upcoming due dates when sending reminders.
 REMINDER_LOOKAHEAD_DAYS = int(os.environ.get("SYLVIA_REMINDER_LOOKAHEAD_DAYS", "2"))
-# How many days ahead to scan Calendar for new events to import.
-CALENDAR_LOOKAHEAD_DAYS = int(os.environ.get("SYLVIA_CALENDAR_LOOKAHEAD_DAYS", "7"))
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -115,14 +112,51 @@ log = configure_daemon_logging("sylvia", also_stdout=True)
 # ---------------------------------------------------------------------------
 
 
-def _already_ran_today() -> bool:
-    if STATE_FILE.exists():
-        return STATE_FILE.read_text().strip() == date.today().isoformat()
-    return False
+# The state file holds the last day that is done. From right before the reminder of a day
+# goes out, it holds that day and the word "sending", until it is certain that the message
+# arrived or the operator was told that it is not. Anything else in it is no state: then
+# nothing is known about today, so nothing is sent.
 
 
-def _mark_ran_today() -> None:
-    STATE_FILE.write_text(date.today().isoformat())
+class Told(Exception):
+    """The run failed, and the operator was told already."""
+
+
+def _recorded(today: date) -> tuple[date | None, bool]:
+    """The last day on record, and whether it is open if its reminder arrived. Without a file there is no such day."""
+    try:
+        found = re.fullmatch(r"([0-9]{4}-[0-9]{2}-[0-9]{2})( sending)?", STATE_FILE.read_text().strip())
+        day = date.fromisoformat(found[1]) if found else None
+    except FileNotFoundError:
+        return None, False
+    except (OSError, ValueError):  # not readable, no text, or no day of the calendar
+        day = None
+    if day is None or day > today:
+        raise RuntimeError(f"{STATE_FILE.name} beside sylvia.py holds no day up to today, so it is not known whether today's reminder went out. "
+                           f"None is sent. If it did not arrive, delete that file and start Sylvia. If it did, write {today} into the file")
+    return day, bool(found[2])
+
+
+def _record(text: str) -> None:
+    """Replace the state as a whole: a stop in the middle leaves the old one, not half a line."""
+    part = STATE_FILE.with_name(f".part_{STATE_FILE.name}")
+    part.write_text(text)
+    os.replace(part, STATE_FILE)
+
+
+@contextmanager
+def _only_one() -> Iterator[bool]:
+    """Whether this is the only Sylvia that runs now. The system takes the lock back when a process ends, however it ends."""
+    folder = os.open(STATE_FILE.parent, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(folder)
 
 
 # ---------------------------------------------------------------------------
@@ -130,489 +164,57 @@ def _mark_ran_today() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _telegram_send(text: str) -> None:
+def _telegram_send(text: str, starting: Callable[[], None] = lambda: None) -> bool:
+    """
+    Send a message and say whether it went out.
+
+    As plain text: a title can hold signs that Telegram would take for markup,
+    and it refuses a message whose markup does not add up.
+
+    With one program and one try: a program that fails or runs out of time can
+    have sent the message already, and a second one would send it again.
+    `starting` is called right before the program starts, when nothing can have gone out.
+    """
+    if not SEND_REMINDERS:
+        log.info("Nothing sent to Telegram: SYLVIA_SEND_REMINDERS is not 1")
+        return False
     node = shutil.which("node")
     send_script = PROJECT_ROOT / "execution" / "lib" / "telegram" / "send.mjs"
-    if node and send_script.exists():
-        try:
-            args = [node, str(send_script), "--text", text]
-            if TELEGRAM_TOPIC_SYLVIA:
-                args += ["--thread-id", TELEGRAM_TOPIC_SYLVIA]
-            subprocess.run(args, timeout=15, capture_output=True, env=os.environ)
-            return
-        except Exception as exc:
-            log.warning(f"send.mjs failed: {exc}, trying fallback")
-
     telegram_cmd = shutil.which("telegram-send")
-    if telegram_cmd:
-        try:
-            subprocess.run(
-                [telegram_cmd, text], timeout=15, capture_output=True, env=os.environ
-            )
-        except Exception as exc:
-            log.warning(f"telegram-send fallback failed: {exc}")
-
-
-# ---------------------------------------------------------------------------
-# Neotoma helpers (via local neotoma CLI, production env)
-# ---------------------------------------------------------------------------
-
-
-def _neotoma_cli(*args: str, input_data: str | None = None) -> dict | list:
-    """Run a neotoma CLI command and return parsed JSON output."""
-    cmd = [NEOTOMA_CMD, "--offline", "--json"] + list(args)
-    env = {**os.environ, "NEOTOMA_ENV": "production"}
-    result = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        input=input_data,
-        env=env,
-    )
-    output = result.stdout.strip()
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"neotoma CLI failed ({result.returncode}): {result.stderr.strip()[:300]}"
-        )
-    parsed = json.loads(output)
-    if isinstance(parsed, dict) and parsed.get("error"):
-        raise RuntimeError(f"neotoma CLI error: {parsed['error']}")
-    return parsed
-
-
-def _task_fields(task: dict) -> dict:
-    """
-    Flatten a task entity's fields across the shapes the Neotoma API returns.
-
-    The list endpoint nests computed fields directly under `snapshot` and puts
-    non-schema fields (e.g. `audience`) under `raw_fragments`. The MCP/store
-    response nests them one level deeper under `snapshot.snapshot`. We merge all
-    of these so callers see a single flat dict regardless of source shape.
-    """
-    snap = task.get("snapshot")
-    if isinstance(snap, dict):
-        # MCP shape: snapshot.snapshot holds the fields; list shape: snapshot does.
-        inner = snap.get("snapshot") if isinstance(snap.get("snapshot"), dict) else None
-        fields = dict(inner) if inner else {
-            k: v
-            for k, v in snap.items()
-            if k not in ("entity_id", "entity_type", "schema_version", "computed_at",
-                         "observation_count", "last_observation_at", "provenance",
-                         "user_id", "canonical_name")
-        }
+    if node and send_script.exists() and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
+        topic = ["--topic", TELEGRAM_TOPIC_SYLVIA] if TELEGRAM_TOPIC_SYLVIA else []
+        command = [node, str(send_script), "--plain", "--text", text, *topic]
+    elif telegram_cmd:
+        command = [telegram_cmd, text]
     else:
-        fields = dict(task.get("fields") or task)
+        log.warning("No program is set up to send Telegram messages")
+        return False
 
-    raw = task.get("raw_fragments")
-    if isinstance(raw, dict):
-        inner_raw = raw.get("snapshot") if isinstance(raw.get("snapshot"), dict) else raw
-        for k, v in inner_raw.items():
-            fields.setdefault(k, v)
-    return fields
-
-
-def _list_tasks_page(limit: int, offset: int) -> list[dict]:
-    data = _neotoma_cli(
-        "entities",
-        "list",
-        "--entity-type",
-        "task",
-        "--limit",
-        str(limit),
-        "--offset",
-        str(offset),
-    )
-    if isinstance(data, list):
-        return data
-    if isinstance(data, dict):
-        return data.get("entities") or data.get("items") or data.get("data") or []
-    return []
-
-
-def fetch_recurring_tasks() -> list[dict]:
-    """
-    Return all Neotoma tasks with a recurrence field set.
-
-    There is no server-side field filter for `recurrence`, and the default
-    task ordering buries the (few) recurring tasks among ~18k one-off tasks,
-    so we page through the full task list once per daily run. A hard page cap
-    bounds the work; if it is ever hit we log loudly rather than silently
-    truncating coverage.
-    """
-    PAGE = 500
-    MAX_PAGES = 80  # 40k tasks ceiling — well above current ~18k
-    recurring: list[dict] = []
-    scanned = 0
+    starting()
     try:
-        for page in range(MAX_PAGES):
-            items = _list_tasks_page(PAGE, page * PAGE)
-            if not items:
-                break
-            scanned += len(items)
-            recurring.extend(t for t in items if _task_fields(t).get("recurrence"))
-            if len(items) < PAGE:
-                break
-        else:
-            log.warning(
-                f"fetch_recurring_tasks hit MAX_PAGES={MAX_PAGES} cap; "
-                "some tasks may not have been scanned — raise the cap."
-            )
-        log.info(
-            f"Neotoma: {scanned} tasks scanned, {len(recurring)} with recurrence"
-        )
-        return recurring
-    except Exception as exc:
-        log.warning(f"Neotoma task fetch failed after {scanned} scanned: {exc}")
-        return recurring
-
-
-def _neotoma_correct(entity_id: str, field: str, value: str, idem: str) -> None:
-    """Apply a correction to a task field via the neotoma CLI."""
-    try:
-        _neotoma_cli(
-            "corrections",
-            "create",
-            "--entity-id",
-            entity_id,
-            "--entity-type",
-            "task",
-            "--field-name",
-            field,
-            "--corrected-value",
-            value,
-            "--idempotency-key",
-            idem,
-        )
-    except Exception as exc:
-        log.warning(f"correction failed ({entity_id}.{field}={value}): {exc}")
-
-
-_APIS_ROUTING_DIR = PROJECT_ROOT / "execution" / "daemons" / "apis"
-
-
-def _route_to_agent(title: str, body: str = "") -> str | None:
-    """
-    Resolve the agent that should own a task, reusing Apis's routing table as the
-    single source of truth. Returns an agent name (e.g. 'monedula', 'cicada') or
-    None when nothing routes — in which case the task stays human/unassigned.
-    """
-    try:
-        if str(_APIS_ROUTING_DIR) not in sys.path:
-            sys.path.insert(0, str(_APIS_ROUTING_DIR))
-        import routing  # apis/routing.py
-
-        tags = routing.infer_tags_from_text(title, body)
-        return routing.resolve_skill(tags)
-    except Exception as exc:
-        log.warning(f"agent-routing lookup failed for {title!r}: {exc}")
-        return None
-
-
-def _neotoma_create_task(payload: dict) -> None:
-    """Create a single task entity via `neotoma entities import` (JSONL)."""
-    import tempfile
-
-    with tempfile.NamedTemporaryFile(
-        "w", suffix=".jsonl", delete=False, encoding="utf-8"
-    ) as fh:
-        fh.write(json.dumps(payload) + "\n")
-        tmp_path = fh.name
-    try:
-        _neotoma_cli("entities", "import", tmp_path)
-    finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+        code = subprocess.run(command, timeout=15, capture_output=True, env=os.environ).returncode
+    except (OSError, subprocess.SubprocessError) as exc:
+        code = type(exc).__name__  # its text would hold the whole message
+    if code != 0:
+        log.warning(f"Telegram message not confirmed by {Path(command[0]).name}: {code}")
+    return code == 0
 
 
 # ---------------------------------------------------------------------------
-# Recurrence rolling
+# Reminders
 # ---------------------------------------------------------------------------
 
 
-def _roll_due_date(recurrence: str, current_due: str) -> str | None:
-    """Roll a due_date forward by one recurrence interval."""
-    try:
-        base = date.fromisoformat(current_due[:10])
-    except ValueError:
-        return None
-
-    rule = recurrence.strip().lower()
-    if rule in ("daily", "1d"):
-        return (base + timedelta(days=1)).isoformat()
-    if rule in ("weekly", "1w", "7d"):
-        return (base + timedelta(weeks=1)).isoformat()
-    if rule in ("biweekly", "2w", "14d", "fortnightly"):
-        return (base + timedelta(weeks=2)).isoformat()
-    if rule in ("monthly",):
-        m = base.month + 1
-        y = base.year + (m - 1) // 12
-        m = ((m - 1) % 12) + 1
-        import calendar
-
-        last_day = calendar.monthrange(y, m)[1]
-        return base.replace(year=y, month=m, day=min(base.day, last_day)).isoformat()
-    if rule in ("quarterly", "3m"):
-        m = base.month + 3
-        y = base.year + (m - 1) // 12
-        m = ((m - 1) % 12) + 1
-        import calendar
-
-        last_day = calendar.monthrange(y, m)[1]
-        return base.replace(year=y, month=m, day=min(base.day, last_day)).isoformat()
-    if rule in ("annual", "annually", "yearly", "1y", "12m"):
-        try:
-            return base.replace(year=base.year + 1).isoformat()
-        except ValueError:  # Feb 29
-            return base.replace(year=base.year + 1, day=28).isoformat()
-
-    m = re.fullmatch(r"(\d+)w", rule)
-    if m:
-        return (base + timedelta(weeks=int(m.group(1)))).isoformat()
-    m = re.fullmatch(r"(\d+)d", rule)
-    if m:
-        return (base + timedelta(days=int(m.group(1)))).isoformat()
-
-    log.warning(f"Unrecognised recurrence rule: {recurrence!r}")
-    return None
-
-
-# ---------------------------------------------------------------------------
-# Google Calendar helpers
-# ---------------------------------------------------------------------------
-
-
-def fetch_upcoming_calendar_events(days: int = 7) -> list[dict]:
-    gws = shutil.which("gws")
-    if not gws:
-        log.warning("gws CLI not found — skipping Calendar scan")
-        return []
-
-    today = date.today()
-    time_min = today.strftime("%Y-%m-%dT00:00:00+02:00")
-    time_max = (today + timedelta(days=days)).strftime("%Y-%m-%dT23:59:59+02:00")
-    params = {
-        "calendarId": "primary",
-        "singleEvents": True,
-        "orderBy": "startTime",
-        "timeMin": time_min,
-        "timeMax": time_max,
-    }
-    try:
-        result = subprocess.run(
-            [gws, "calendar", "events", "list", "--params", json.dumps(params)],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            env=os.environ,
-        )
-        if result.returncode != 0:
-            log.warning(f"gws calendar list failed: {result.stderr.strip()[:200]}")
-            return []
-        data = json.loads(result.stdout)
-        items = data.get("items") or []
-        log.info(f"Calendar: {len(items)} upcoming event(s) over next {days} days")
-        return items
-    except Exception as exc:
-        log.warning(f"Calendar fetch error: {exc}")
-        return []
-
-
-def create_calendar_event(title: str, event_date: str) -> bool:
-    gws = shutil.which("gws")
-    if not gws:
-        return False
-    body = {
-        "summary": title,
-        "start": {"date": event_date},
-        "end": {"date": event_date},
-    }
-    try:
-        result = subprocess.run(
-            [
-                gws,
-                "calendar",
-                "events",
-                "insert",
-                "--params",
-                json.dumps({"calendarId": "primary"}),
-                "--json",
-                json.dumps(body),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            env=os.environ,
-        )
-        if result.returncode == 0:
-            log.info(f"Created Calendar event: {title!r} on {event_date}")
-            return True
-        log.warning(
-            f"Calendar insert failed for {title!r}: {result.stderr.strip()[:200]}"
-        )
-        return False
-    except Exception as exc:
-        log.warning(f"Calendar insert error: {exc}")
-        return False
-
-
-def _event_date(event: dict) -> str:
-    start = event.get("start") or {}
-    return start.get("date") or (start.get("dateTime") or "")[:10]
-
-
-def _calendar_event_matches_task(event: dict, task_title: str, task_due: str) -> bool:
-    """Loose match: same title (case-insensitive) and date within 1 day."""
-    event_title = (event.get("summary") or "").lower().strip()
-    if event_title != (task_title or "").lower().strip():
-        return False
-    ev_date = _event_date(event)
-    if not ev_date or not task_due:
-        return False
-    try:
-        delta = abs(
-            (date.fromisoformat(ev_date) - date.fromisoformat(task_due[:10])).days
-        )
-        return delta <= 1
-    except ValueError:
-        return False
-
-
-# ---------------------------------------------------------------------------
-# Core passes
-# ---------------------------------------------------------------------------
-
-
-def process_recurring_tasks(
-    tasks: list[dict], calendar_events: list[dict]
-) -> list[str]:
-    """Roll completed tasks forward, sync to Calendar, collect human reminders."""
-    today = date.today()
-    lookahead = today + timedelta(days=REMINDER_LOOKAHEAD_DAYS)
-    reminders: list[str] = []
-
-    for task in tasks:
-        entity_id = task.get("entity_id") or task.get("id") or ""
-        fields = _task_fields(task)
-        title = str(fields.get("title") or fields.get("name") or "(unnamed)")
-        due_str = str(fields.get("due_date") or "")[:10]
-        status = str(fields.get("status") or "").lower()
-        recurrence = str(fields.get("recurrence") or "")
-        audience = str(fields.get("audience") or "agent").lower()
-
-        # Parked by planning: no calendar event, no reminder. The task stays in
-        # `tasks`, so import_calendar_tasks still matches its existing event
-        # and does not import a duplicate.
-        if is_backlog(status):
-            continue
-
-        # Roll forward completed tasks whose due date has passed
-        if status in ("done", "complete", "completed") and due_str:
-            try:
-                due_date = date.fromisoformat(due_str)
-            except ValueError:
-                due_date = None
-            if due_date and due_date <= today:
-                new_due = _roll_due_date(recurrence, due_str)
-                if new_due and entity_id:
-                    stamp = today.isoformat()
-                    _neotoma_correct(
-                        entity_id, "due_date", new_due, f"sylvia-roll-due-{entity_id}-{stamp}"
-                    )
-                    _neotoma_correct(
-                        entity_id, "status", "pending", f"sylvia-roll-status-{entity_id}-{stamp}"
-                    )
-                    log.info(f"Rolled {title!r}: due_date {due_str} → {new_due}")
-                    due_str = new_due
-
-        # Ensure a Calendar event exists for the upcoming due date
-        if due_str:
-            has_event = any(
-                _calendar_event_matches_task(ev, title, due_str)
-                for ev in calendar_events
-            )
-            if not has_event:
-                create_calendar_event(title, due_str)
-
-        # Reminder for human-audience tasks coming due
-        if audience == "human" and due_str:
-            try:
-                due_date = date.fromisoformat(due_str)
-            except ValueError:
-                continue
-            if today <= due_date <= lookahead:
-                days_left = (due_date - today).days
-                when = (
-                    "today"
-                    if days_left == 0
-                    else "tomorrow"
-                    if days_left == 1
-                    else f"in {days_left} days ({due_str})"
-                )
-                reminders.append(f"📌 *{title}* due {when}")
-
-    return reminders
-
-
-def import_calendar_tasks(
-    calendar_events: list[dict], existing_tasks: list[dict]
-) -> int:
-    """Create a Neotoma task for each upcoming Calendar event with no match."""
-    created = 0
-    for event in calendar_events:
-        title = (event.get("summary") or "").strip()
-        ev_date = _event_date(event)
-        if not title or not ev_date:
-            continue
-
-        matched = any(
-            _calendar_event_matches_task(
-                event,
-                str(_task_fields(t).get("title") or _task_fields(t).get("name") or ""),
-                str(_task_fields(t).get("due_date") or ""),
-            )
-            for t in existing_tasks
-        )
-        if matched:
-            continue
-
-        # Operator-personal events stay human + unassigned; everything else is
-        # routed to an agent via the shared Apis routing table (single source of
-        # truth), and only marked audience=agent when a concrete assignee resolves.
-        personal_kw = {
-            "yoga", "therapy", "osteopath", "haircut", "doctor", "dentist",
-            "medical", "gym", "family", "birthday", "café", "cafe", "lunch",
-            "dinner", "coffee",
-        }
-        if any(kw in title.lower() for kw in personal_kw):
-            audience, assigned_to = "human", None
-        else:
-            assigned_to = _route_to_agent(title)
-            audience = "agent" if assigned_to else "human"
-
-        payload = {
-            "entity_type": "task",
-            "title": title,
-            "due_date": ev_date,
-            "audience": audience,
-            "status": "pending",
-            "notes": "imported from Google Calendar by Sylvia",
-        }
-        if assigned_to:
-            payload["assigned_to"] = assigned_to
-        try:
-            _neotoma_create_task(payload)
-            log.info(
-                f"Imported Calendar task: {title!r} due {ev_date} "
-                f"(audience={audience}, assigned_to={assigned_to or '-'})"
-            )
-            created += 1
-        except Exception as exc:
-            log.warning(f"Failed to import task {title!r}: {exc}")
-
-    return created
+def collect_reminders(tasks: list[RecurringTask], today: date) -> list[str]:
+    """One line for each open task of the operator that is due soon. The ones that cannot be judged go to the log."""
+    soon, unclear = due_soon(tasks, today, REMINDER_LOOKAHEAD_DAYS)
+    for task_id, field in unclear:
+        log.warning(f"No reminder possible without a readable {field}: {task_id}")
+    when = {0: "today", 1: "tomorrow"}
+    return [
+        f"📌 {task.title} due {when.get((due - today).days, f'in {(due - today).days} days ({due})')}"
+        for due, task in soon
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -626,48 +228,96 @@ def main() -> None:
     enforce_deploy_checkout(
         "sylvia",
         Path(__file__).resolve(),
-        why="Recurring-task rollforward mutates Neotoma tasks.",
+        why="Its reminders go to the operator.",
         plist_label="com.ateles.sylvia",
     )
 
     log.info("Sylvia starting.")
+    with _only_one() as alone:
+        if alone:
+            _remind(date.today())
+        else:
+            log.info("Another Sylvia is running — exiting.")
 
-    if _already_ran_today():
+
+def _remind(today: date) -> None:
+    """Read, send and record, for the day on which this run began, also if it ends after midnight."""
+    day = today.isoformat()
+    last, in_doubt = _recorded(today)
+    if in_doubt:
+        _tell_the_doubt(last, today)
+    elif last == today:
         log.info("Already ran today — exiting.")
         return
-    _mark_ran_today()
 
-    recurring_tasks = fetch_recurring_tasks()
-    calendar_events = fetch_upcoming_calendar_events(days=CALENDAR_LOOKAHEAD_DAYS)
-
-    reminders = process_recurring_tasks(recurring_tasks, calendar_events)
-
-    imported = import_calendar_tasks(calendar_events, recurring_tasks)
-    if imported:
-        log.info(f"Imported {imported} new task(s) from Calendar")
-
+    # A read that fails ends the run, and the day does not count as done.
+    tasks = recurring_tasks(neotoma_io.request)
+    log.info(f"Neotoma: {len(tasks)} tasks with recurrence")
+    reminders = collect_reminders(tasks, today)
+    if reminders and not SEND_REMINDERS:
+        # The day does not count as done, so a start after switching it on still reminds.
+        log.info(f"{len(reminders)} reminder(s) due, none sent: SYLVIA_SEND_REMINDERS is not 1")
+        return
     if reminders:
         msg = "\n".join(
-            ["🗓️ *Sylvia* — upcoming tasks requiring your attention:", ""] + reminders
+            ["🗓️ Sylvia — upcoming tasks requiring your attention:", ""] + reminders
         )
-        _telegram_send(msg)
+        sent = _telegram_send(msg, starting=lambda: _record(f"{day} sending"))
+        if not sent and _recorded(today) == (today, True):
+            _tell_the_doubt(today, today)
+        if not sent:  # no program is set up, so nothing can have arrived and a later start may try
+            raise RuntimeError(f"{len(reminders)} reminder(s) not sent: no program is set up to send them")
         log.info(f"Sent {len(reminders)} reminder(s) via Telegram")
     else:
         log.info("No human-audience reminders to send today")
 
+    try:
+        _record(day)
+    except OSError as exc:
+        what = "Today's reminder was sent" if reminders else "Nothing was due"
+        raise RuntimeError(f"{what}, but the day could not be recorded ({type(exc).__name__})") from exc
     log.info("Sylvia run complete.")
 
 
-if __name__ == "__main__":
+def _tell_the_doubt(day: date, today: date) -> None:
+    """Say that the reminder of this day may have arrived or not. Ends the run, unless the day is over and the operator knows.
+
+    The doubt stays on record until the message about it is confirmed. So a stop in between, or a Telegram that is down,
+    leaves it to the next start, also on a later day. Switched off, the log and the notifier are all there is.
+    """
+    if day == today:
+        text = (f"Today's reminder may have arrived or not. It is not sent again today. "
+                f"To send it again, delete {STATE_FILE.name} beside sylvia.py and start Sylvia")
+    else:
+        text = (f"The reminder of {day:%A, %B} {day.day}, {day.year} may have arrived or not, and none went out after it. "
+                f"A task that was due by now is not listed again, so look at those yourself")
+    if _alert(text) or not SEND_REMINDERS:
+        _record(day.isoformat())
+        if day < today:
+            return
+    raise Told(text)
+
+
+def _alert(text: str) -> bool:
+    log.error(f"Sylvia: {text}")
+    _notify(f"sylvia: {text}", priority="blocker")
+    return _telegram_send(f"🔴 Sylvia: {text}")
+
+
+def run() -> int:
+    """One start of the daemon. Returns its exit code; a failed run sends an alert."""
     _notify("sylvia started", priority="info")
     try:
         main()
-        _notify("sylvia run complete", priority="info")
+    except Told:
+        return 1
     except Exception as exc:
-        log.exception(f"Sylvia fatal error: {exc}")
-        _notify(f"sylvia fatal error: {exc}", priority="blocker")
-        try:
-            _telegram_send(f"🔴 Sylvia fatal error: {exc}")
-        except Exception:
-            pass
-        sys.exit(1)
+        log.exception("Sylvia failed")
+        _alert(f"fatal error: {exc}")
+        return 1
+    _notify("sylvia run complete", priority="info")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(run())
