@@ -194,9 +194,10 @@ def scan_projects(root: Path, state_path: Path, now: datetime, report=None) -> S
             result.malformed_files += 1
         if report is not None:
             active = {_key(path, call.tool_use_id) for call in calls}
+            prefix = f"{path.parent.name}:{path.stem}:"
             for key in list(state):
-                if key.startswith(f"{path.parent.name}:{path.stem}:") and (
-                    key.rsplit(":", 1)[-1] in resolved
+                if key.startswith(prefix) and (
+                    key[len(prefix):] in resolved
                     or (whole_file and not malformed and key not in active)
                 ):
                     del state[key]
