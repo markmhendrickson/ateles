@@ -5,6 +5,7 @@ import os
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 import stuck_prompt_detector as detector
@@ -71,6 +72,13 @@ def test_parallel_tool_results_leave_unanswered_call_pending(tmp_path):
     assert [finding.tool_use_id for finding in findings] == ["tool-1"]
 
 
+def test_plain_text_content_does_not_hide_pending_tool(tmp_path):
+    root = tmp_path / "projects"
+    plain = json.dumps({"type": "user", "message": {"content": "plain text"}})
+    transcript(root, [tool(NOW - timedelta(minutes=25)), plain])
+    assert [finding.tool_use_id for finding in detector.scan_projects(root, tmp_path / "state.json", NOW)] == ["tool-1"]
+
+
 def test_three_parallel_calls_partial_results(tmp_path):
     root = tmp_path / "projects"
     transcript(root, [parallel_tools(NOW - timedelta(minutes=25), 3), result(NOW, "tool-1")])
@@ -89,14 +97,71 @@ def test_read_only_scan_does_not_suppress_notification(tmp_path):
     assert state.stat().st_mode & 0o777 == 0o600
 
 
-def test_completed_ended_old_and_malformed_are_not_reported(tmp_path):
+def test_completed_and_ended_are_not_reported_but_idle_pending_is(tmp_path):
     root = tmp_path / "projects"
     old = NOW - timedelta(minutes=25)
     transcript(root, [tool(old), event("user", NOW, [{"type": "tool_result", "tool_use_id": "tool-1"}])], session="completed")
     transcript(root, [tool(old), result(NOW, "tool-1"), event("assistant", NOW, [{"type": "text", "text": "done"}])], session="ended")
     transcript(root, [tool(old)], session="stale", modified=NOW - timedelta(hours=7))
-    transcript(root, ["{malformed", json.dumps({"type": "assistant", "message": "bad"}), tool(NOW - timedelta(minutes=5))], session="malformed")
-    assert detector.scan_projects(root, tmp_path / "state.json", NOW) == []
+    findings = detector.scan_projects(root, tmp_path / "state.json", NOW)
+    assert [finding.session_id for finding in findings] == ["stale"]
+
+
+def test_stuck_and_repeat_threshold_boundaries_with_offset(tmp_path):
+    root = tmp_path / "projects"
+    transcript(root, [tool((NOW - timedelta(minutes=20)).astimezone(timezone(timedelta(hours=-5))))])
+    state = tmp_path / "state.json"
+    assert detector.scan_projects(root, state, NOW) == []
+    assert len(detector.scan_projects(root, state, NOW + timedelta(microseconds=1), lambda *_: True)) == 1
+    saved = json.loads(state.read_text())
+    key = next(iter(saved))
+    saved[key] = (NOW + timedelta(microseconds=1)).astimezone(timezone(timedelta(hours=3))).isoformat()
+    state.write_text(json.dumps(saved))
+    assert detector.scan_projects(root, state, NOW + timedelta(hours=2), lambda *_: True) == []
+    assert len(detector.scan_projects(root, state, NOW + timedelta(hours=2, microseconds=1), lambda *_: True)) == 1
+
+
+def test_incomplete_transcript_preserves_alert_and_cli_reports_source(tmp_path, capsys):
+    root = tmp_path / "projects"
+    path = transcript(root, [tool(NOW - timedelta(minutes=25))])
+    state = tmp_path / "state.json"
+    assert len(detector.scan_projects(root, state, NOW, lambda *_: True)) == 1
+    previous = state.read_text()
+    for bad in ("{malformed", json.dumps({"type": "assistant", "message": "bad"}),
+                json.dumps({"message": {"content": []}}),
+                json.dumps({"type": "user", "message": {"content": [None]}}),
+                json.dumps({"type": "assistant", "timestamp": "2026-12-31T19:00:00", "message": {"content": [{"type": "tool_use", "id": "x", "name": "Bash"}]}})):
+        path.write_text(bad + "\n")
+        with pytest.raises(detector.DetectorUnavailable):
+            detector.scan_projects(root, state, NOW, lambda *_: True)
+        assert state.read_text() == previous
+        assert detector.main(["--projects-root", str(root), "--state", str(state)]) != 0
+        output = capsys.readouterr()
+        assert str(path) in output.err
+        assert bad not in output.err
+
+
+def test_malformed_prefix_of_large_transcript_is_unavailable(tmp_path):
+    root = tmp_path / "projects"
+    path = transcript(root, ["{malformed", event("assistant", NOW, [{"type": "text", "text": "x" * (200 * 1024)}])])
+    with pytest.raises(detector.DetectorUnavailable) as error:
+        detector.scan_projects(root, tmp_path / "state.json", NOW)
+    assert str(path) in str(error.value)
+
+
+def test_naive_scan_time_is_unavailable(tmp_path):
+    with pytest.raises(detector.DetectorUnavailable):
+        detector.scan_projects(tmp_path, tmp_path / "state.json", NOW.replace(tzinfo=None))
+
+
+def test_skipped_transcript_file_is_unavailable(tmp_path, capsys):
+    root = tmp_path / "projects"
+    project = root / "repo"
+    project.mkdir(parents=True)
+    skipped = project / "desk.jsonl"
+    skipped.mkdir()
+    assert detector.main(["--projects-root", str(root)]) != 0
+    assert str(skipped) in capsys.readouterr().err
 
 
 def test_desk_stale_urgent_and_repeat_suppression(tmp_path):
@@ -110,6 +175,93 @@ def test_desk_stale_urgent_and_repeat_suppression(tmp_path):
     assert not detector.check_decisions_desk(root, "desk", briefs, tasks, state, NOW + timedelta(hours=1), sent.append)
     assert len(sent) == 1
     assert detector.check_decisions_desk(root, "desk", briefs, tasks, state, NOW + timedelta(hours=3, minutes=1), sent.append)
+
+
+def test_queued_cards_chooses_earliest_instant_across_offsets(tmp_path):
+    briefs, tasks = records(tmp_path, deadline="2027-01-01T10:00:00-05:00")
+    with briefs.open("a") as handle:
+        handle.write(json.dumps({"entity_id": "brief-2", "snapshot": {"status": "awaiting_operator", "task_entity_id": "task-2"}}) + "\n")
+    with tasks.open("a") as handle:
+        handle.write(json.dumps({"entity_id": "task-2", "snapshot": {"status": "awaiting_approval", "priority": "urgent", "deadline": "2027-01-01T11:00:00Z"}}) + "\n")
+    assert detector._queued_cards(briefs, tasks)[1] == "2027-01-01T11:00:00Z"
+
+
+def test_desk_threshold_and_repeat_boundary_with_offset(tmp_path):
+    root = tmp_path / "projects"
+    transcript(root, [tool((NOW - timedelta(hours=2)).astimezone(timezone(timedelta(hours=2))))])
+    briefs, tasks = records(tmp_path)
+    state = tmp_path / "state.json"
+    sent = []
+    assert not detector.check_decisions_desk(root, "desk", briefs, tasks, state, NOW, sent.append)
+    assert detector.check_decisions_desk(root, "desk", briefs, tasks, state, NOW + timedelta(microseconds=1), sent.append)
+    saved = json.loads(state.read_text())
+    saved["desk_alert"]["sent_at"] = (NOW + timedelta(microseconds=1)).astimezone(timezone(timedelta(hours=-5))).isoformat()
+    state.write_text(json.dumps(saved))
+    assert not detector.check_decisions_desk(root, "desk", briefs, tasks, state, NOW + timedelta(hours=3), sent.append)
+    assert detector.check_decisions_desk(root, "desk", briefs, tasks, state, NOW + timedelta(hours=3, microseconds=1), sent.append)
+
+
+def test_desk_unconfirmed_alert_can_retry(tmp_path):
+    root = tmp_path / "projects"
+    transcript(root, [tool(NOW - timedelta(hours=3))])
+    briefs, tasks = records(tmp_path)
+    for session in ("desk", "unknown"):
+        state = tmp_path / f"{session}.json"
+        sent = []
+        assert not detector.check_decisions_desk(root, session, briefs, tasks, state, NOW, lambda message: sent.append(message) or False)
+        assert not state.exists() or ("desk_alert" not in json.loads(state.read_text()) and "configuration_alerted" not in json.loads(state.read_text()))
+        assert detector.check_decisions_desk(root, session, briefs, tasks, state, NOW + timedelta(minutes=1), sent.append)
+        assert len(sent) == 2
+
+
+def test_missing_task_and_required_fields_preserve_desk_alert(tmp_path, capsys, monkeypatch):
+    root = tmp_path / "projects"
+    transcript(root, [tool(NOW - timedelta(hours=3))])
+    briefs, tasks = records(tmp_path)
+    state = tmp_path / "state.json"
+    assert detector.check_decisions_desk(root, "desk", briefs, tasks, state, NOW, lambda _: True)
+    previous = state.read_text()
+    monkeypatch.setenv("ATELES_DECISIONS_DESK_SESSION_ID", "desk")
+    for row in ({"entity_id": "task-other", "snapshot": {"status": "awaiting_approval", "priority": "normal"}},
+                {"entity_id": "task-1", "snapshot": {"status": "awaiting_approval"}},
+                {"entity_id": "task-1", "snapshot": {"status": "awaiting_approval", "priority": "normal", "deadline": ""}},
+                {"entity_id": "task-1", "snapshot": {"status": "awaiting_approval", "priority": "normal", "deadline": "2027-01-01T10:00:00"}}):
+        tasks.write_text(json.dumps(row) + "\n")
+        with pytest.raises(detector.DetectorUnavailable):
+            detector.check_decisions_desk(root, "desk", briefs, tasks, state, NOW, lambda _: True)
+        assert detector.main(["--decisions-desk", "--projects-root", str(root), "--briefs", str(briefs), "--tasks", str(tasks), "--state", str(tmp_path / "state.json")]) != 0
+        error = capsys.readouterr().err
+        assert str(tasks) in error or str(briefs) in error
+        assert state.read_text() == previous
+    tasks.write_text(json.dumps({"entity_id": "task-1", "snapshot": {"status": "awaiting_approval", "priority": "normal"}}) + "\n")
+    briefs.write_text(json.dumps({"entity_id": "brief-1", "snapshot": {"status": "awaiting_operator"}}) + "\n")
+    with pytest.raises(detector.DetectorUnavailable):
+        detector.check_decisions_desk(root, "desk", briefs, tasks, state, NOW, lambda _: True)
+    assert state.read_text() == previous
+
+
+def test_desk_malformed_transcript_preserves_alert(tmp_path):
+    root = tmp_path / "projects"
+    path = transcript(root, [tool(NOW - timedelta(hours=3))])
+    briefs, tasks = records(tmp_path)
+    state = tmp_path / "state.json"
+    assert detector.check_decisions_desk(root, "desk", briefs, tasks, state, NOW, lambda _: True)
+    previous = state.read_text()
+    path.write_text("{malformed\n")
+    with pytest.raises(detector.DetectorUnavailable):
+        detector.check_decisions_desk(root, "desk", briefs, tasks, state, NOW, lambda _: True)
+    assert state.read_text() == previous
+
+
+def test_complete_answer_clears_alert(tmp_path):
+    root = tmp_path / "projects"
+    transcript(root, [tool(NOW - timedelta(hours=3))])
+    briefs, tasks = records(tmp_path)
+    state = tmp_path / "state.json"
+    assert detector.check_decisions_desk(root, "desk", briefs, tasks, state, NOW, lambda _: True)
+    transcript(root, [tool(NOW - timedelta(hours=3)), result(NOW, "tool-1")])
+    assert not detector.check_decisions_desk(root, "desk", briefs, tasks, state, NOW, lambda _: True)
+    assert "desk_alert" not in json.loads(state.read_text())
 
 
 def test_desk_recent_prompt_waits_unless_urgent(tmp_path):

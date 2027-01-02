@@ -16,8 +16,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-TAIL_BYTES = 200 * 1024
-RECENT_FILE = timedelta(hours=6)
 STUCK_AFTER = timedelta(minutes=20)
 DESK_AFTER = timedelta(hours=2)
 STUCK_REPEAT = timedelta(hours=2)
@@ -36,25 +34,28 @@ class Pending:
 def _time(value):
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        return parsed if parsed.tzinfo else None
-    except (AttributeError, ValueError):
+        return parsed if parsed.tzinfo and parsed.utcoffset() is not None else None
+    except (AttributeError, TypeError, ValueError):
         return None
+
+
+def _instant(value, action, source):
+    parsed = _time(value)
+    if parsed is None:
+        raise DetectorUnavailable(action, source)
+    return parsed
 
 
 def _tail_events(path):
     with path.open("rb") as handle:
-        handle.seek(0, os.SEEK_END)
-        size = handle.tell()
-        handle.seek(max(0, size - TAIL_BYTES))
-        if size > TAIL_BYTES:
-            handle.readline()  # discard a partial first line
         for raw in handle:
             try:
                 row = json.loads(raw)
             except (UnicodeDecodeError, ValueError):
-                continue
-            if isinstance(row, dict):
-                yield row
+                raise DetectorUnavailable("read transcript", path) from None
+            if not isinstance(row, dict):
+                raise DetectorUnavailable("read transcript", path)
+            yield row
 
 
 def pending_calls(path):
@@ -62,24 +63,34 @@ def pending_calls(path):
     pending = {}
     for row in _tail_events(path):
         kind = row.get("type")
+        if not isinstance(kind, str) or not kind:
+            raise DetectorUnavailable("read transcript", path)
         if kind not in {"assistant", "user"}:
             continue
         message = row.get("message")
         content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, str):
+            continue  # Claude also stores plain user and assistant text as a string.
         if not isinstance(content, list):
-            continue
+            raise DetectorUnavailable("read transcript", path)
+        if any(not isinstance(part, dict) for part in content):
+            raise DetectorUnavailable("read transcript", path)
         if kind == "assistant":
-            stamp = _time(row.get("timestamp"))
             for part in content:
                 if not isinstance(part, dict) or part.get("type") != "tool_use":
                     continue
                 ident, name = part.get("id"), part.get("name")
-                if stamp and isinstance(ident, str) and isinstance(name, str):
-                    pending[ident] = Pending(path.stem, path.parent.name, ident, name, stamp)
+                if not isinstance(ident, str) or not ident or not isinstance(name, str) or not name:
+                    raise DetectorUnavailable("read transcript", path)
+                stamp = _instant(row.get("timestamp"), "read transcript", path)
+                pending[ident] = Pending(path.stem, path.parent.name, ident, name, stamp)
         else:
             for part in content:
                 if isinstance(part, dict) and part.get("type") == "tool_result":
-                    pending.pop(part.get("tool_use_id"), None)
+                    ident = part.get("tool_use_id")
+                    if not isinstance(ident, str) or not ident:
+                        raise DetectorUnavailable("read transcript", path)
+                    pending.pop(ident, None)
     return list(pending.values())
 
 
@@ -122,10 +133,21 @@ def _paths(root):
     for project in project_paths:
         try:
             with os.scandir(project) as transcripts:
-                paths = [Path(entry.path) for entry in transcripts if entry.is_file() and entry.name.endswith(".jsonl")]
+                paths = []
+                for entry in transcripts:
+                    if not entry.name.endswith(".jsonl"):
+                        continue
+                    if not entry.is_file():
+                        raise DetectorUnavailable("read transcript", entry.path)
+                    paths.append(Path(entry.path))
         except OSError as exc:
             raise DetectorUnavailable("read project directory", project) from exc
         yield from paths
+
+
+def _require_now(now):
+    if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
+        raise DetectorUnavailable("read scan time", "now")
 
 
 class DetectorUnavailable(Exception):
@@ -136,13 +158,12 @@ class DetectorUnavailable(Exception):
 
 
 def scan_projects(root, state_path, now, report=None):
+    _require_now(now)
     state = _load_state(state_path) if report is not None else {}
     findings = []
     active = set()
     for path in _paths(root):
         try:
-            if now - datetime.fromtimestamp(path.stat().st_mtime, timezone.utc) > RECENT_FILE:
-                continue
             calls = pending_calls(path)
         except OSError as exc:
             raise DetectorUnavailable("read transcript", path) from exc
@@ -151,7 +172,7 @@ def scan_projects(root, state_path, now, report=None):
                 continue
             key = f"{pending.project}:{pending.session_id}:{pending.tool_use_id}"
             active.add(key)
-            last = _time(state.get(key))
+            last = _instant(state[key], "read state", state_path) if key in state else None
             if report is None or last is None or now - last >= STUCK_REPEAT:
                 findings.append(pending)
                 if report is not None and report(pending, now) is True:
@@ -183,17 +204,27 @@ def _queued_cards(briefs_path, tasks_path):
     latest_briefs = {row["entity_id"]: row["snapshot"] for row in _records(briefs_path)}
     cards = {}
     for brief_id, brief in latest_briefs.items():
+        if not isinstance(brief.get("status"), str):
+            raise DetectorUnavailable("read decision record", briefs_path)
         if brief.get("status") != "awaiting_operator":
             continue
         task_id = brief.get("task_entity_id")
-        task = tasks.get(task_id, {})
-        key = task_id or brief_id
-        cards[key] = (task.get("priority") == "urgent", task.get("deadline") or task.get("due_at"))
-    deadlines = [deadline for _, deadline in cards.values() if _time(deadline)]
-    return len(cards), min(deadlines) if deadlines else "none", any(urgent for urgent, _ in cards.values()), cards
+        if not isinstance(task_id, str) or not task_id or task_id not in tasks:
+            raise DetectorUnavailable("read decision record", briefs_path)
+        task = tasks[task_id]
+        if not isinstance(task.get("status"), str) or not isinstance(task.get("priority"), str):
+            raise DetectorUnavailable("read decision record", tasks_path)
+        deadline = task["deadline"] if "deadline" in task else task.get("due_at")
+        if deadline is not None:
+            _instant(deadline, "read decision record", tasks_path)
+        cards[task_id] = (task["priority"] == "urgent", deadline)
+    deadlines = [deadline for _, deadline in cards.values() if deadline is not None]
+    earliest = min(deadlines, key=lambda value: _instant(value, "read decision record", tasks_path)) if deadlines else "none"
+    return len(cards), earliest, any(urgent for urgent, _ in cards.values()), cards
 
 
 def check_decisions_desk(root, session_id, briefs_path, tasks_path, state_path, now, alert):
+    _require_now(now)
     state = _load_state(state_path)
     paths = list(_paths(root))
     configuration_error = None
@@ -215,8 +246,6 @@ def check_decisions_desk(root, session_id, briefs_path, tasks_path, state_path, 
         state["configuration_alerted"] = True
         _save_state(state_path, state)
         return True
-    if state.pop("configuration_alerted", None) is not None:
-        _save_state(state_path, state)
     count, deadline, urgent, cards = _queued_cards(briefs_path, tasks_path)
     pending = []
     for path in matching:
@@ -224,6 +253,8 @@ def check_decisions_desk(root, session_id, briefs_path, tasks_path, state_path, 
             pending.extend(pending_calls(path))
         except OSError as exc:
             raise DetectorUnavailable("read decisions desk transcript", path) from exc
+    if state.pop("configuration_alerted", None) is not None:
+        _save_state(state_path, state)
     # A non-AskUserQuestion tool_use can be waiting at Claude's permission gate.
     stale_ids = sorted(f"{call.project}:{call.session_id}:{call.tool_use_id}" for call in pending if now - call.started > DESK_AFTER)
     if not (stale_ids or urgent):
@@ -239,7 +270,9 @@ def check_decisions_desk(root, session_id, briefs_path, tasks_path, state_path, 
         causes.append("stale prompt pending")
     message = f"Decisions desk: {count} queued cards; earliest deadline {deadline}; {', '.join(causes)}"
     previous = state.get(key, {})
-    last = _time(previous.get("sent_at")) if isinstance(previous, dict) else None
+    if not isinstance(previous, dict):
+        raise DetectorUnavailable("read state", state_path)
+    last = _instant(previous["sent_at"], "read state", state_path) if "sent_at" in previous else None
     if isinstance(previous, dict) and previous.get("fingerprint") == fingerprint and last and now - last < DESK_REPEAT:
         return False
     if alert(message) is False:
