@@ -21,6 +21,7 @@ import pre_panel_gate as gate  # noqa: E402
 HEAD = "a" * 40
 BASE = "b" * 40
 BODY = "Design basis: docs/foundation/principles.md#purpose\nChanged `execution/scripts/a.py`."
+_SCAN_CONTEXT = ContextVar("pre_panel_scan_context")
 
 
 def pr(checks=None, body=BODY, additions=10, deletions=2):
