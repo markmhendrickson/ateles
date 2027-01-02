@@ -36,6 +36,16 @@ class Home:
         return subprocess.run([sys.executable, str(self.hook), *args], env=env, capture_output=True, text=True,
                               input=event if isinstance(event, str) else json.dumps(event))
 
+    def warning(self, event):
+        """What the reader is shown when this event comes. The command that ended is not disturbed."""
+        result = self.run(event)
+        assert result.returncode == 0 and "gmail_pass_cleanup" not in result.stderr  # a broken event is also noted there by what reads it
+        if not result.stdout:
+            return ""
+        answer = json.loads(result.stdout)
+        assert list(answer) == ["systemMessage"]
+        return answer["systemMessage"]
+
     def checkout(self, folder, *more):
         """The hook runs from a copy, whose path a command has to quote."""
         root = folder / "a checkout"
@@ -80,11 +90,30 @@ def test_only_its_own_command_closes_an_approval(home):
     assert home.records() == ["other"]
 
 
-@pytest.mark.parametrize("event", ["", "[]", "{", {"tool_name": "Bash"}, {"tool_name": "Bash", "session_id": "session-a"},
-                                   {"tool_name": "Bash", "session_id": "session-a", "tool_use_id": None}])
-def test_an_end_without_ids_closes_nothing_and_disturbs_nothing(home, event):
+@pytest.mark.parametrize("event", ["", "[]", "{", {"session_id": "session-a"}, {"tool_name": "Bash"}, {"tool_name": "Bash", "session_id": "session-a"},
+                                   {"tool_name": "Bash", "tool_use_id": "use-1"}, {"tool_name": "Bash", "session_id": "session-a", "tool_use_id": None},
+                                   {"tool_name": "Bash", "session_id": "session-a", "tool_use_id": ""}, {"tool_name": "Bash", "session_id": "session-a", "tool_use_id": 1},
+                                   {"tool_name": "Bash", "session_id": ["session-a"], "tool_use_id": "use-1"}])
+def test_an_end_that_names_no_command_closes_nothing_and_says_so(home, event):
+    assert home.warning(event) == "" and not home.state.exists(), "nothing is open, so nothing is said"
     home.open()
-    assert home.run(event).returncode == 0 and home.records() == ["use-1"]
+    said = home.warning(event)
+    assert "its event does not say which one, so no approval was closed" in said and "ten minutes after it was opened" in said
+    assert "put right" not in said and home.records() == ["use-1"]
+    assert home.shell(_advised(said)).returncode == 0 and not home.records()
+    assert home.warning(event) == ""
+
+
+def test_an_old_record_gives_no_warning(home):
+    home.open()
+    old = next(home.state.glob("approval-*"))
+    os.utime(old, (0, 0))
+    assert home.warning({"tool_name": "Bash"}) == ""
+
+
+def test_the_end_of_another_tool_gives_no_warning(home):
+    home.open()
+    assert home.warning({"tool_name": "Read"}) == "" and home.records() == ["use-1"]
 
 
 def test_an_end_without_an_approval_leaves_no_trace(home):
@@ -152,11 +181,10 @@ def test_each_message_is_true_while_the_cause_is_there_and_its_advice_works_once
     home.open()
     clear, named = obstruct(home, root)
     try:
-        result = home.run({"session_id": "session-a", "tool_name": "Bash", "tool_use_id": "use-1"})
-        assert result.returncode == 0 and not result.stdout and home.records() == ["use-1"]
-        assert "not closed: " in result.stderr and named in result.stderr and "ten minutes after it was opened" in result.stderr
-        assert "first put right what this error says" in result.stderr
-        command = _advised(result.stderr)
+        said = home.warning({"session_id": "session-a", "tool_name": "Bash", "tool_use_id": "use-1"})
+        assert home.records() == ["use-1"]
+        assert "not closed: " in said and named in said and "ten minutes after it was opened" in said and "first put right what this error says, then run" in said
+        command = _advised(said)
         early = home.shell(command)  # the reader runs it without putting anything right
         assert early.returncode == 1 and not early.stdout and home.records() == ["use-1"]
         assert early.stderr.startswith("Not closed: ") and named in early.stderr and "ten minutes after it was opened" in early.stderr
@@ -170,9 +198,9 @@ def test_each_message_is_true_while_the_cause_is_there_and_its_advice_works_once
 def test_closing_by_hand_works_where_the_hook_itself_cannot_read_its_event(home, tmp_path):
     home.checkout(tmp_path)  # without the module that reads the event
     home.open()
-    result = home.run({"session_id": "session-a", "tool_name": "Bash", "tool_use_id": "use-1"})
-    assert result.returncode == 0 and "_session_integrity" in result.stderr and home.records()
-    assert home.shell(_advised(result.stderr)).returncode == 0 and not home.records()
+    said = home.warning({"session_id": "session-a", "tool_name": "Bash", "tool_use_id": "use-1"})
+    assert "_session_integrity" in said and home.records()
+    assert home.shell(_advised(said)).returncode == 0 and not home.records()
 
 
 def _wired(path, event):

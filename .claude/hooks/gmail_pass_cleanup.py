@@ -3,10 +3,14 @@
 
 By hand, with --close, it ends the approval of this session whatever its state:
 for an approved command that was refused or cut off, which no hook reports.
+An event that does not name its command closes nothing. That, and a closing that
+failed, is shown to the reader with the way to end the approval.
 """
+import json
 import os
 import shlex
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve()
@@ -30,19 +34,35 @@ def by_hand(args):
     return 0
 
 
+def warn(what, first=""):
+    """Show a warning to the reader, in the form that Claude Code and Codex both take from a hook."""
+    print(json.dumps({"systemMessage": (
+        f"[gmail_pass_cleanup] {what}. If this session has an open Gmail approval, it ends ten minutes after it was opened. To end it at once, "
+        f"{first}run `{COMMAND}` while no approved command of this session is running. It says whether the approval is closed.")}))
+
+
+def some_record():
+    """Whether any session may have an open approval. An event that does not name its command may not name its session either."""
+    from gmail_approval import MAX_AGE, state_dir
+    return any(time.time() - path.lstat().st_mtime <= MAX_AGE for path in state_dir().glob("approval-*"))
+
+
 def main(args):
     if args:
         return by_hand(args)
     try:
         from _session_integrity import read_hook_input
         from gmail_approval import close_approval
-        payload = read_hook_input()
-        if payload.get("tool_name") == "Bash" and payload.get("tool_use_id"):  # without an id it would close any
-            close_approval(payload.get("session_id"), payload["tool_use_id"])
+        event = read_hook_input()
+        ids = event.get("session_id"), event.get("tool_use_id")
+        if event.get("tool_name") not in (None, "Bash"):
+            return 0
+        if all(isinstance(one, str) and one for one in ids):
+            close_approval(*ids)
+        elif some_record():  # not closed: it may belong to a command that is still running
+            warn("a command ended, but its event does not say which one, so no approval was closed")
     except Exception as exc:  # noqa: BLE001 — never disturb a command that already ran; the approval ends after ten minutes
-        print(f"[gmail_pass_cleanup] not closed: {exc}. If this session has an open Gmail approval, it ends ten minutes after it was opened. To end "
-              f"it at once, first put right what this error says, then run `{COMMAND}` while no approved command of this session is running. "
-              "It says whether the approval is closed.", file=sys.stderr)
+        warn(f"not closed: {exc}", "first put right what this error says, then ")
     return 0
 
 
